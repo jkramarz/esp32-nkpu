@@ -1,0 +1,63 @@
+# NKPU server that stores its key in NVS. It survives a power loss and
+# unlocks by itself again, like JNKPU reading its key file — but a stolen
+# device serves the key wherever it is powered, unless NVS is encrypted.
+esphome:
+  name: nkpu-nvs
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+nkpu_server:
+  key_storage: nvs
+  admin_token: !secret nkpu_admin_token
+
+binary_sensor:
+  - platform: nkpu_server
+    active:
+      name: NKPU active
+
+text_sensor:
+  - platform: nkpu_server
+    state:
+      name: NKPU state
+    last_error:
+      name: NKPU last error
+
+sensor:
+  - platform: nkpu_server
+    unlock_count:
+      name: NKPU unlocks
+    unlock_failure_count:
+      name: NKPU unlock failures
+    ignored_count:
+      name: NKPU ignored packets
+
+button:
+  - platform: nkpu_server
+    activate:
+      name: NKPU activate
+    deactivate:
+      name: NKPU deactivate
+    wipe:
+      name: NKPU wipe

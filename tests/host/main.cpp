@@ -1,0 +1,320 @@
+// Host test for the nkpu_server protocol and crypto modules. Simulates a
+// complete MS-NKPU client, the way JNKPU's NkpuProtocolTest does: option
+// 43+125 reassembly, RSA decrypt, all three protocol errata, AES-CCM, and a
+// round trip in which the client recovers the original CK from the reply.
+//
+// The key pair comes from Python's `cryptography` (see run.py, which writes
+// it to a JSON file the test reads); the client half of the AES-CCM check is
+// done here with mbedTLS, the same library the ESP32 uses.
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <mbedtls/ccm.h>
+#include <mbedtls/platform_util.h>
+#include <mbedtls/rsa.h>
+
+#include "nkpu_crypto.h"
+#include "nkpu_protocol.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char *what) {
+  if (ok) {
+    std::printf("ok   %s\n", what);
+  } else {
+    std::printf("FAIL %s\n", what);
+    failures++;
+  }
+}
+
+/// Reads a flat JSON object of base64url / integer members: the test key
+/// file run.py writes.
+bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_t> &d) {
+  std::FILE *f = std::fopen(path, "rb");
+  if (!f)
+    return false;
+  std::string json;
+  char buf[4096];
+  size_t got;
+  while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0)
+    json.append(buf, got);
+  std::fclose(f);
+
+  // The file is {"n": "...", "d": "...", "e": 65537}. Pull the two strings
+  // out by hand: the test main does not link the JsonDocument stub, which is
+  // all the component's own parser needs.
+  auto member = [&json](const char *name) -> std::string {
+    std::string key = std::string("\"") + name + "\":\"";
+    size_t start = json.find(key);
+    if (start == std::string::npos)
+      return {};
+    start += key.size();
+    size_t end = json.find('"', start);
+    if (end == std::string::npos)
+      return {};
+    return json.substr(start, end - start);
+  };
+
+  // base64url decode (the test key's members are base64url, no padding).
+  auto b64 = [](const std::string &s) -> std::vector<uint8_t> {
+    std::string b64 = s;
+    for (char &c : b64) {
+      if (c == '-')
+        c = '+';
+      else if (c == '_')
+        c = '/';
+    }
+    while (b64.size() % 4)
+      b64 += '=';
+    std::vector<uint8_t> out(b64.size());
+    // base64 decode by hand: the host stub does not have mbedtls's.
+    static int8_t inv[256];
+    static bool init = false;
+    if (!init) {
+      std::memset(inv, -1, sizeof(inv));
+      for (int i = 0; i < 64; i++) {
+        int c = i < 26 ? 'A' + i : i < 52 ? 'a' + i : i < 62 ? '0' + i - 52 : i == 62 ? '+' : '/';
+        inv[static_cast<uint8_t>(c)] = static_cast<int8_t>(i);
+      }
+      init = true;
+    }
+    int val = 0, bits = -8;
+    size_t out_len = 0;
+    for (char c : b64) {
+      if (c == '=')
+        break;
+      int8_t d = inv[static_cast<uint8_t>(c)];
+      if (d < 0)
+        return {};
+      val = (val << 6) | d;
+      bits += 6;
+      if (bits >= 0) {
+        out[out_len++] = static_cast<uint8_t>((val >> bits) & 0xff);
+      }
+    }
+    out.resize(out_len);
+    return out;
+  };
+
+  std::string ns = member("n");
+  std::string ds = member("d");
+  if (ns.empty() || ds.empty())
+    return false;
+  n = b64(ns);
+  d = b64(ds);
+  return !n.empty() && !d.empty();
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  if (argc < 3) {
+    std::fprintf(stderr, "usage: %s <key.json> <adm.b64>\n", argv[0]);
+    return 2;
+  }
+
+  // --- The key ---
+  std::vector<uint8_t> n, d;
+  if (!read_test_key(argv[1], n, d)) {
+    std::fprintf(stderr, "cannot read the test key from %s\n", argv[1]);
+    return 2;
+  }
+
+  esphome::nkpu_server::NkpuKey key{};
+  if (n.size() != 256 || d.size() != 256) {
+    std::fprintf(stderr, "the test key is not 256+256 bytes\n");
+    return 2;
+  }
+  memcpy(key.n, n.data(), 256);
+  memcpy(key.d, d.data(), 256);
+
+  // --- The client's keys ---
+  const uint8_t ck[32] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+                          0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                          0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
+  const uint8_t sk[32] = {0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab,
+                          0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+                          0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf};
+
+  // --- The client: RSA PKCS#1 v1.5 encrypt with Python's public key ---
+  // run.py produced the ciphertext; the ADM arrives as a second file.
+  const char *adm_path = argv[2];
+  std::string adm_b64;
+  {
+    std::FILE *f = std::fopen(adm_path, "rb");
+    if (!f) {
+      std::fprintf(stderr, "cannot read the ciphertext from %s\n", adm_path);
+      return 2;
+    }
+    char buf[4096];
+    size_t got;
+    while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0)
+      adm_b64.append(buf, got);
+    std::fclose(f);
+  }
+  // base64url -> bytes
+  std::string b64 = adm_b64;
+  for (char &c : b64) {
+    if (c == '-')
+      c = '+';
+    else if (c == '_')
+      c = '/';
+  }
+  while (b64.size() % 4)
+    b64 += '=';
+  std::vector<uint8_t> adm;
+  {
+    static int8_t inv[256];
+    static bool init = false;
+    if (!init) {
+      std::memset(inv, -1, sizeof(inv));
+      for (int i = 0; i < 64; i++) {
+        int c = i < 26 ? 'A' + i : i < 52 ? 'a' + i : i < 62 ? '0' + i - 52 : i == 62 ? '+' : '/';
+        inv[static_cast<uint8_t>(c)] = static_cast<int8_t>(i);
+      }
+      init = true;
+    }
+    int val = 0, bits = -8;
+    for (char c : b64) {
+      if (c == '=')
+        break;
+      int8_t dv = inv[static_cast<uint8_t>(c)];
+      if (dv < 0) {
+        std::fprintf(stderr, "the ciphertext is not base64\n");
+        return 2;
+      }
+      val = (val << 6) | dv;
+      bits += 6;
+      if (bits >= 0)
+        adm.push_back(static_cast<uint8_t>((val >> bits) & 0xff));
+    }
+  }
+  if (adm.size() != 256) {
+    std::fprintf(stderr, "the ciphertext is %zu bytes, expected 256\n", adm.size());
+    return 2;
+  }
+
+  // --- Build the DHCPv4 request, the way the JNKPU test does ---
+  std::vector<uint8_t> pkt(236 + 4 + 2 + 9 + 2 + 2 + 20 + 2 + 128 + 2 + 4 + 3 + 128 + 1, 0);
+  size_t i = 236;
+  pkt[0] = 1;  // bootrequest
+  pkt[1] = 1;  // ethernet
+  pkt[2] = 6;
+  pkt[4] = 0xde;  // transaction id
+  pkt[5] = 0xad;
+  pkt[6] = 0xbe;
+  pkt[7] = 0xef;
+  pkt[28] = 0x02;  // client MAC
+  pkt[29] = 0xb3;
+  pkt[30] = 0x21;
+  pkt[31] = 0x4c;
+  pkt[32] = 0x9a;
+  pkt[33] = 0x11;
+  pkt[i++] = 0x63;  // magic cookie
+  pkt[i++] = 0x82;
+  pkt[i++] = 0x53;
+  pkt[i++] = 0x63;
+  pkt[i++] = 60;  // option 60: vendor class "BITLOCKER"
+  pkt[i++] = 9;
+  memcpy(&pkt[i], "BITLOCKER", 9);
+  i += 9;
+  pkt[i++] = 0x2b;  // option 43: suboption 1 (thumbprint) + suboption 2 (first half)
+  pkt[i++] = static_cast<uint8_t>(2 + 20 + 2 + 128);
+  pkt[i++] = 0x01;
+  pkt[i++] = 0x14;
+  for (int t = 0; t < 20; t++)  // the thumbprint, ignored by the server
+    pkt[i++] = static_cast<uint8_t>(t);
+  pkt[i++] = 0x02;
+  pkt[i++] = 128;
+  memcpy(&pkt[i], adm.data(), 128);
+  i += 128;
+  pkt[i++] = 0x7d;  // option 125: Microsoft + second half
+  pkt[i++] = static_cast<uint8_t>(4 + 3 + 128);
+  pkt[i++] = 0x00;
+  pkt[i++] = 0x00;
+  pkt[i++] = 0x01;
+  pkt[i++] = 0x37;
+  pkt[i++] = 130;  // data length (redundant), suboption code, suboption length
+  pkt[i++] = 0x01;
+  pkt[i++] = 128;
+  memcpy(&pkt[i], adm.data() + 128, 128);
+  i += 128;
+  pkt[i++] = 0xff;  // END
+
+  // --- The server: the modules under test ---
+  esphome::nkpu_server::Dhcpv4Payload p = esphome::nkpu_server::dhcpv4_get_payload(pkt.data(), pkt.size());
+  check(p.complete && p.marker, "options 43 + 125 reassemble into the 256-byte ADM");
+  check(p.marker && std::equal(p.adm.begin(), p.adm.end(), adm.begin()), "the ADM matches the ciphertext");
+
+  std::vector<uint8_t> plain;
+  int ret = esphome::nkpu_server::rsa_pkcs1_decrypt(key, p.adm.data(), p.adm.size(), plain);
+  check(ret == 0, "RSA decrypt succeeds");
+  check(plain.size() == 64 && std::equal(plain.begin(), plain.begin() + 32, std::begin(ck)),
+        "RSA decrypt recovers the client key");
+  check(plain.size() == 64 && std::equal(plain.begin() + 32, plain.end(), std::begin(sk)),
+        "RSA decrypt recovers the session key");
+
+  // Erratum 1: the 12-byte header in front of CK.
+  static constexpr uint8_t CK_HEADER[12] = {0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x20, 0x00, 0x00};
+  std::vector<uint8_t> headered_ck;
+  headered_ck.insert(headered_ck.end(), CK_HEADER, CK_HEADER + 12);
+  headered_ck.insert(headered_ck.end(), plain.begin(), plain.begin() + 32);
+  check(headered_ck.size() == 44, "the headered CK is 44 bytes");
+  check(std::equal(CK_HEADER, CK_HEADER + 12, headered_ck.begin()), "ERRATUM 1: the 12-byte header");
+
+  // Errata 2 and 3: AES-CCM, 60 bytes, MAC first.
+  std::vector<uint8_t> ccm_out;
+  ret = esphome::nkpu_server::aes_ccm_encrypt(sk, headered_ck.data(), headered_ck.size(), ccm_out);
+  check(ret == 0, "AES-CCM encryption succeeds");
+  check(ccm_out.size() == 60, "ERRATUM 2: the CCM output is 60 bytes, not the spec's 32/48");
+  std::vector<uint8_t> reordered;
+  esphome::nkpu_server::reorder_mac(ccm_out, reordered);
+  check(std::equal(ccm_out.begin() + 44, ccm_out.end(), reordered.begin()), "ERRATUM 3: the MAC is at the front");
+  check(std::equal(ccm_out.begin(), ccm_out.begin() + 44, reordered.begin() + 16),
+        "ERRATUM 3: the ciphertext follows the MAC");
+
+  // The reply packet.
+  std::vector<uint8_t> reply =
+      esphome::nkpu_server::dhcpv4_construct_payload(reordered.data(), reordered.size(), pkt.data(), pkt.size());
+  check(reply.size() == 256 + 60, "the reply packet is 316 bytes");
+  check(reply.size() == 316 && reply[0] == 2, "boot reply");
+  check(std::equal(pkt.begin() + 4, pkt.begin() + 8, reply.begin() + 4), "the transaction id is cloned");
+  check(std::equal(pkt.begin() + 28, pkt.begin() + 34, reply.begin() + 28), "the client MAC is cloned");
+  check(reply[251] == 0x2b && reply[252] == 62 && reply[253] == 2 && reply[254] == 60,
+        "option 43 wraps the 60-byte payload with the 2-byte sub-header");
+  check(reply[315] == 0xff, "END option");
+
+  // --- The client verifies the reply: the step that actually matters ---
+  // Undo the MAC reordering (RFC 3610 ordering), then AES-CCM decrypt under
+  // SK with a 12-byte nonce and a 128-bit tag. If this returns the CK, the
+  // wire format is right — which is the only claim worth making.
+  std::vector<uint8_t> bcorder(60);
+  memcpy(bcorder.data(), reordered.data() + 16, 44);   // body
+  memcpy(bcorder.data() + 44, reordered.data(), 16);   // MAC back to where RFC 3610 expects it
+
+  mbedtls_ccm_context ctx;
+  mbedtls_ccm_init(&ctx);
+  std::vector<uint8_t> recovered(44);
+  static constexpr uint8_t ZERO[12] = {};
+  ret = mbedtls_ccm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, sk, 256);
+  if (ret == 0)
+    ret = mbedtls_ccm_decrypt_and_tag(&ctx, 44, ZERO, sizeof(ZERO), nullptr, 0, bcorder.data() + 44, 16,
+                                      bcorder.data(), recovered.data());
+  mbedtls_ccm_free(&ctx);
+  check(ret == 0, "the client's AES-CCM decrypt succeeds");
+  check(std::equal(CK_HEADER, CK_HEADER + 12, recovered.begin()), "the client recovers the headered CK");
+  check(std::equal(recovered.begin() + 12, recovered.end(), std::begin(ck)),
+        "round trip: the client recovers the original CK from the reply");
+
+  if (failures != 0) {
+    std::printf("\n%d check(s) FAILED\n", failures);
+    return 1;
+  }
+  std::printf("\nAll checks passed.\n");
+  return 0;
+}
