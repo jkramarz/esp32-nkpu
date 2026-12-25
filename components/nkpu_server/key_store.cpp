@@ -9,7 +9,13 @@
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+// mbedTLS 4 moved the legacy headers under mbedtls/private/ (see
+// nkpu_crypto.cpp).
+#if __has_include(<mbedtls/gcm.h>)
 #include <mbedtls/gcm.h>
+#else
+#include <mbedtls/private/gcm.h>
+#endif
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 

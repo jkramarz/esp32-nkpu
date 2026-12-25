@@ -13,7 +13,9 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <lwip/inet.h>
+#include <lwip/ip6.h>
 #include <lwip/sockets.h>
+#include <lwip/udp.h>
 #include <mbedtls/platform_util.h>
 
 #include "esphome/core/hal.h"
@@ -403,7 +405,10 @@ Result NkpuServer::status(bool detailed) {
       doc["key"]["modulus_sha1"] = info.sha1_fingerprint;
     }
 
-    doc["active_since_s"] = this->state_ == State::ACTIVE ? (millis() - this->active_since_ms_) / 1000 : nullptr;
+    if (this->state_ == State::ACTIVE)
+      doc["active_since_s"] = (millis() - this->active_since_ms_) / 1000;
+    else
+      doc["active_since_s"] = nullptr;
 
     uint32_t auth_failure_count;
     {

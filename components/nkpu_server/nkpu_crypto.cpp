@@ -7,10 +7,21 @@
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <mbedtls/base64.h>
+// mbedTLS 4 (ESP-IDF 6) moved the legacy crypto headers under
+// mbedtls/private/; mbedTLS 3.x, which the host test builds against, still
+// exposes them publicly.
+#if __has_include(<mbedtls/ccm.h>)
 #include <mbedtls/ccm.h>
+#else
+#include <mbedtls/private/ccm.h>
+#endif
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
+#if __has_include(<mbedtls/rsa.h>)
 #include <mbedtls/rsa.h>
+#else
+#include <mbedtls/private/rsa.h>
+#endif
 
 #include "esphome/core/log.h"
 
@@ -37,13 +48,12 @@ void wipe(std::vector<uint8_t> &v) {
 
 void *WipingAllocator::allocate(size_t size) { return malloc(size); }
 
-void *WipingAllocator::deallocate(void *ptr) {
+void WipingAllocator::deallocate(void *ptr) {
   if (ptr == nullptr)
-    return nullptr;
+    return;
   // ArduinoJson passes no size; the heap knows the block's.
   mbedtls_platform_zeroize(ptr, heap_caps_get_allocated_size(ptr));
   free(ptr);
-  return nullptr;
 }
 
 void *WipingAllocator::reallocate(void *ptr, size_t new_size) {

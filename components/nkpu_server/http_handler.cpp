@@ -100,7 +100,6 @@ void HttpHandler::handleBody(AsyncWebServerRequest *request, uint8_t *data, size
 void HttpHandler::handleRequest(AsyncWebServerRequest *request) {
   char url_buf[AsyncWebServerRequest::URL_BUF_SIZE];
   Route route = match(request->url_to(url_buf));
-  const char *method = method_name(request->method());
   this->handle_(request, route);
   this->reset_body_();
 }
@@ -118,7 +117,7 @@ int HttpHandler::handle_(AsyncWebServerRequest *request, Route route) {
   }
 
   bool is_post = route != Route::STATUS;
-  if (method != (is_post ? HTTP_POST : HTTP_GET)) {
+  if (request->method() != (is_post ? HTTP_POST : HTTP_GET)) {
     httpd_resp_set_hdr(*request, "Allow", is_post ? "POST" : "GET");
     result = Result::text(405, "Method not allowed");
     this->send_(request, result);

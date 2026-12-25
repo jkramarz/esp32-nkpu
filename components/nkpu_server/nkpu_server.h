@@ -5,6 +5,8 @@
 #include <utility>
 #include <vector>
 
+#include <lwip/ip_addr.h>
+
 #include "esphome/components/web_server_base/web_server_base.h"
 
 #include "esphome/core/component.h"
@@ -24,6 +26,12 @@
 #include "key_store.h"
 #include "nkpu_crypto.h"
 
+// The listeners hold lwIP UDP control blocks; nkpu_server.cpp includes
+// <lwip/udp.h> for the real definitions. Declaring the tags at global scope
+// here stops the namespace below from inventing its own udp_pcb/pbuf types.
+struct udp_pcb;
+struct pbuf;
+
 namespace esphome::nkpu_server {
 
 enum class KeyStorage : uint8_t { RAM, NVS };
@@ -42,6 +50,8 @@ enum class Secret : uint8_t { TOKEN, PASSWORD };
 class NkpuServer : public Component {
  public:
   explicit NkpuServer(web_server_base::WebServerBase *base) : base_(base), handler_(this) {}
+
+  ~NkpuServer();
 
   void setup() override;
   void dump_config() override;

@@ -384,7 +384,7 @@ class Allocator {
  public:
   virtual ~Allocator() = default;
   virtual void *allocate(size_t size) = 0;
-  virtual void *deallocate(void *ptr) = 0;
+  virtual void deallocate(void *ptr) = 0;
   virtual void *reallocate(void *ptr, size_t new_size) = 0;
 };
 
