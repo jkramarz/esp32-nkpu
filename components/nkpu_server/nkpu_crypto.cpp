@@ -23,16 +23,6 @@ static constexpr size_t KEY_BYTES = 256;  // RSA-2048
 
 NkpuKey::~NkpuKey() { mbedtls_platform_zeroize(this->d, sizeof(this->d)); }
 
-bool NkpuKey::operator==(const NkpuKey &other) const {
-  // Constant-time: a timing difference would leak where n differs.
-  uint8_t diff = 0;
-  for (size_t i = 0; i < sizeof(this->n); i++) {
-    diff |= this->n[i] ^ other.n[i];
-    diff |= this->d[i] ^ other.d[i];
-  }
-  return diff == 0;
-}
-
 void wipe(std::string &s) {
   // capacity() excludes the terminator, which is part of the buffer too.
   mbedtls_platform_zeroize(s.data(), s.capacity() + 1);
@@ -300,9 +290,12 @@ KeyInfo key_info(const NkpuKey &key) {
 // --- RSA PKCS#1 v1.5 decryption ---
 
 /// Decrypts one block without a random generator: there is no blinding, and
-/// the exact-length check by the caller restores the JNKPU behaviour of
-/// failing the unlock on malformed input. The RSA context and its MPIs are
-/// about a kilobyte of stack in total, which the lwIP tcpip thread has.
+/// mbedTLS reports invalid padding explicitly (MBEDTLS_ERR_RSA_INVALID_PADDING)
+/// rather than the rsa crate's implicit rejection that JNKPU's crypto.rs
+/// documents; the exact-length check by the caller restores the JNKPU
+/// behaviour of failing the unlock on malformed input. The RSA context and
+/// its MPIs are about a kilobyte of stack in total, which the lwIP tcpip
+/// thread has.
 int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len, std::vector<uint8_t> &out) {
   if (len != KEY_BYTES)
     return MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
@@ -326,8 +319,10 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
     ret = mbedtls_rsa_complete(&rsa);
 
   // The plaintext must be exactly 64 bytes (CK+SK); any other length means
-  // bad padding. mbedtls_rsa_pkcs1_decrypt reports that, and so does the
-  // length check below; either way the caller fails the unlock.
+  // bad padding. mbedTLS reports invalid padding explicitly
+  // (MBEDTLS_ERR_RSA_INVALID_PADDING), and the length check below catches a
+  // structurally valid but wrong-length block; either way the caller fails
+  // the unlock.
   std::vector<uint8_t> plain(KEY_BYTES);
   if (ret == 0) {
     size_t plain_len = KEY_BYTES;

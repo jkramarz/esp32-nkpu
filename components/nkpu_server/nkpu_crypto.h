@@ -44,7 +44,6 @@ class WipingAllocator : public ArduinoJson::Allocator {
 struct NkpuKey {
   uint8_t n[256];  // modulus
   uint8_t d[256];  // private exponent
-  bool operator==(const NkpuKey &other) const;
   ~NkpuKey();
 };
 
@@ -73,9 +72,10 @@ std::string base64url(const uint8_t *data, size_t len);
 KeyInfo key_info(const NkpuKey &key);
 
 /// Decrypts the client's 256-byte PKCS#1 v1.5 payload into CK+SK (64 bytes).
-/// Like the rsa crate's implicit rejection, malformed input decrypts to a
-/// deterministic synthetic message; the exact length check restores the
-/// Java/JNKPU behaviour of failing the unlock ("Bad padding in payload").
+/// mbedTLS reports invalid padding explicitly (MBEDTLS_ERR_RSA_INVALID_PADDING),
+/// unlike the rsa crate's implicit rejection that JNKPU's crypto.rs documents;
+/// the exact length check restores the Java/JNKPU behaviour of failing the
+/// unlock ("Bad padding in payload") either way.
 /// @return 0 on success.
 int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len, std::vector<uint8_t> &out);
 

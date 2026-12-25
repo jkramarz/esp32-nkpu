@@ -16,6 +16,12 @@ MS-NKPU client, the way JNKPU's `NkpuProtocolTest` does:
 - verifies the reply the way a BitLocker client would, recovering the
   original CK.
 
+It also feeds the parser malformed packets — truncation, a bad magic
+cookie, a missing END, a missing BITLOCKER marker — and the RSA decrypt a
+wrong-length and a garbage ciphertext; every one must be refused, never
+parsed or decrypted into something. These are the same cases the JNKPU
+Rust port's test suite covers.
+
 ## Running
 
 ```bash
@@ -32,6 +38,9 @@ inside esp32-tang's `nix develop`, `IDF_PATH` is already set.
 ## What it proves
 
 The whole crypto chain and both packet layouts, without touching Windows or
-an ESP32 — the same claim JNKPU's test makes for its Java code. It does not
-prove the lwIP wiring (`nkpu_server.cpp`), the NVS store, or the HTTP
-handler; those need a device.
+an ESP32 — the same claim JNKPU's test makes for its Java code. It also runs
+the parser against malformed packets, the way JNKPU's Rust port tests them:
+truncation, a bad magic cookie, a missing END, a missing BITLOCKER marker,
+and garbage ciphertexts that must fail the padding check. It does not prove
+the lwIP wiring (`nkpu_server.cpp`), the NVS store, or the HTTP handler;
+those need a device.

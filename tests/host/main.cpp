@@ -289,6 +289,51 @@ int main(int argc, char **argv) {
         "option 43 wraps the 60-byte payload with the 2-byte sub-header");
   check(reply[315] == 0xff, "END option");
 
+  // --- Malformed and truncated packets: ignored, not parsed ---
+  // The same cases the JNKPU Rust port tests (rejects_truncated_packets,
+  // bad magic cookie, missing END, no BITLOCKER marker). Every one must
+  // yield complete == false; none of them may read past the end.
+  {
+    auto truncated = esphome::nkpu_server::dhcpv4_get_payload(pkt.data(), pkt.size() - 1);
+    check(!truncated.complete, "a packet truncated before the END is ignored");
+  }
+  {
+    std::vector<uint8_t> bad_cookie = pkt;
+    bad_cookie[236] = 0x00;  // clobber the magic cookie
+    auto p2 = esphome::nkpu_server::dhcpv4_get_payload(bad_cookie.data(), bad_cookie.size());
+    check(!p2.complete, "a bad magic cookie is ignored");
+  }
+  {
+    std::vector<uint8_t> no_end = pkt;
+    no_end.pop_back();  // drop the END option
+    auto p3 = esphome::nkpu_server::dhcpv4_get_payload(no_end.data(), no_end.size());
+    check(!p3.complete, "a packet without the END option is ignored");
+  }
+  {
+    std::vector<uint8_t> no_marker = pkt;
+    memset(&no_marker[236 + 4 + 2 + 2], 'X', 9);  // clobber "BITLOCKER"
+    auto p4 = esphome::nkpu_server::dhcpv4_get_payload(no_marker.data(), no_marker.size());
+    check(!p4.complete, "a packet without the BITLOCKER marker is ignored");
+  }
+  {
+    auto tiny = esphome::nkpu_server::dhcpv4_get_payload(pkt.data(), 100);
+    check(!tiny.complete, "a packet shorter than the BOOTP header is ignored");
+  }
+  // A wrong-length ciphertext is refused before any RSA work.
+  {
+    std::vector<uint8_t> plain_out;
+    int r = esphome::nkpu_server::rsa_pkcs1_decrypt(key, adm.data(), 100, plain_out);
+    check(r != 0 && plain_out.empty(), "a wrong-length ciphertext is refused");
+  }
+  // A random 256-byte block is not a valid PKCS#1 v1.5 padding: it must
+  // fail, not decrypt to something.
+  {
+    std::vector<uint8_t> garbage(256, 0xab);
+    std::vector<uint8_t> plain_out;
+    int r = esphome::nkpu_server::rsa_pkcs1_decrypt(key, garbage.data(), garbage.size(), plain_out);
+    check(r != 0, "a garbage ciphertext fails the padding check");
+  }
+
   // --- The client verifies the reply: the step that actually matters ---
   // Undo the MAC reordering (RFC 3610 ordering), then AES-CCM decrypt under
   // SK with a 12-byte nonce and a 128-bit tag. If this returns the CK, the
