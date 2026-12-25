@@ -65,11 +65,9 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
     return json.substr(start, end - start);
   };
 
-  // base64url decode (the test key's members are base64url, no padding).
-  // The string is 344 chars for 256 bytes: 256 bytes need ceil(256/3)*4 =
-  // 344 base64 chars *with* padding, so the writer's output has no '=' but
-  // the length is already a multiple of 4 — the padding loop below must not
-  // add anything, and the decode must not stop at a spurious '='.
+  // base64url decode. The writer's output for a 256-byte member is 344
+  // chars: 342 data chars plus "==", already a multiple of 4, so the
+  // padding loop below adds nothing and the decode stops at the first '='.
   auto b64 = [](const std::string &s) -> std::vector<uint8_t> {
     std::string b64 = s;
     for (char &c : b64) {
@@ -96,7 +94,7 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
       inv[static_cast<uint8_t>('/')] = 63;
       init = true;
     }
-    int val = 0, bits = -8;
+    int val = 0, bits = 0;
     size_t out_len = 0;
     for (char c : b64) {
       if (c == '=')
@@ -114,15 +112,9 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
         val &= (1u << bits) - 1;
       }
     }
-    // The last group of 4 chars encodes the final 1 byte (256 = 85*3 + 1):
-    // after the loop, `bits` holds the leftover bits of that byte. The
-    // writer's base64url has no padding, so the final group's two trailing
-    // sextets are zero; `bits` ends at 4, not 6, because the last emitted
-    // byte consumed 8 of the group's bits and 4 remain for the final byte.
-    if (bits >= 4) {
-      out.push_back(static_cast<uint8_t>((val << (4 - bits)) & 0xff));
-      out_len++;
-    }
+    // The bits left after the loop are padding zeros, not data: for the
+    // writer's 344-char output the final group is 2 chars + "==", whose 12
+    // bits emit the last byte inside the loop and leave 4. Drop them.
     out.resize(out_len);
     return out;
   };
@@ -170,9 +162,12 @@ int main(int argc, char **argv) {
   memcpy(key.d, d.data(), 256);
 
   // --- The client's keys ---
-  const uint8_t ck[32] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                          0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-                          0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
+  // The same values the generators in run.py / run_wsl.sh encrypt:
+  // ck = 0x11..0x30, sk = 0xa0..0xbf, each 32 bytes.
+  const uint8_t ck[32] = {0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+                          0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+                          0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+                          0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30};
   const uint8_t sk[32] = {0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab,
                           0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
                           0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf};
@@ -220,7 +215,7 @@ int main(int argc, char **argv) {
       inv[static_cast<uint8_t>('/')] = 63;
       init = true;
     }
-    int val = 0, bits = -8;
+    int val = 0, bits = 0;
     for (char c : b64) {
       if (c == '=')
         break;
@@ -237,9 +232,7 @@ int main(int argc, char **argv) {
         val &= (1u << bits) - 1;
       }
     }
-    if (bits >= 4) {
-      adm.push_back(static_cast<uint8_t>((val << (4 - bits)) & 0xff));
-    }
+    // The leftover bits are padding zeros, not data (see the key decoder).
   }
   if (adm.size() != 256) {
     std::fprintf(stderr, "the ciphertext is %zu bytes, expected 256\n", adm.size());
@@ -247,9 +240,9 @@ int main(int argc, char **argv) {
   }
 
   // --- Build the DHCPv4 request, the way the JNKPU test does ---
-  // 236 (BOOTP) + 4 (magic) + 2+9 (opt 60) + 2+20+2+128 (opt 43) + 2+4+3+128
-  // (opt 125) + 1 (END).
-  std::vector<uint8_t> pkt(236 + 4 + 2 + 9 + 2 + 20 + 2 + 128 + 2 + 4 + 3 + 128 + 1, 0);
+  // 236 (BOOTP) + 4 (magic) + 2+9 (opt 60) + 2+2+20+2+128 (opt 43: the
+  // option header, then both sub-options) + 2+4+3+128 (opt 125) + 1 (END).
+  std::vector<uint8_t> pkt(236 + 4 + 2 + 9 + 2 + 2 + 20 + 2 + 128 + 2 + 4 + 3 + 128 + 1, 0);
   size_t i = 236;
   pkt[0] = 1;  // bootrequest
   pkt[1] = 1;  // ethernet
@@ -317,7 +310,8 @@ int main(int argc, char **argv) {
     headered_ck.insert(headered_ck.end(), plain.begin(), plain.begin() + 32);
   }
   check(headered_ck.size() == 44, "the headered CK is 44 bytes");
-  check(std::equal(CK_HEADER, CK_HEADER + 12, headered_ck.begin()), "ERRATUM 1: the 12-byte header");
+  check(headered_ck.size() == 44 && std::equal(CK_HEADER, CK_HEADER + 12, headered_ck.begin()),
+        "ERRATUM 1: the 12-byte header");
 
   // Errata 2 and 3: AES-CCM, 60 bytes, MAC first.
   std::vector<uint8_t> ccm_out;
@@ -326,8 +320,11 @@ int main(int argc, char **argv) {
   check(ccm_out.size() == 60, "ERRATUM 2: the CCM output is 60 bytes, not the spec's 32/48");
   std::vector<uint8_t> reordered;
   esphome::nkpu_server::reorder_mac(ccm_out, reordered);
-  check(std::equal(ccm_out.begin() + 44, ccm_out.end(), reordered.begin()), "ERRATUM 3: the MAC is at the front");
-  check(std::equal(ccm_out.begin(), ccm_out.begin() + 44, reordered.begin() + 16),
+  check(ccm_out.size() == 60 && reordered.size() == 60 &&
+            std::equal(ccm_out.begin() + 44, ccm_out.end(), reordered.begin()),
+        "ERRATUM 3: the MAC is at the front");
+  check(ccm_out.size() == 60 && reordered.size() == 60 &&
+            std::equal(ccm_out.begin(), ccm_out.begin() + 44, reordered.begin() + 16),
         "ERRATUM 3: the ciphertext follows the MAC");
 
   // The reply packet.
@@ -335,11 +332,13 @@ int main(int argc, char **argv) {
       esphome::nkpu_server::dhcpv4_construct_payload(reordered.data(), reordered.size(), pkt.data(), pkt.size());
   check(reply.size() == 256 + 60, "the reply packet is 316 bytes");
   check(reply.size() == 316 && reply[0] == 2, "boot reply");
-  check(std::equal(pkt.begin() + 4, pkt.begin() + 8, reply.begin() + 4), "the transaction id is cloned");
-  check(std::equal(pkt.begin() + 28, pkt.begin() + 34, reply.begin() + 28), "the client MAC is cloned");
-  check(reply[251] == 0x2b && reply[252] == 62 && reply[253] == 2 && reply[254] == 60,
+  check(reply.size() == 316 && std::equal(pkt.begin() + 4, pkt.begin() + 8, reply.begin() + 4),
+        "the transaction id is cloned");
+  check(reply.size() == 316 && std::equal(pkt.begin() + 28, pkt.begin() + 34, reply.begin() + 28),
+        "the client MAC is cloned");
+  check(reply.size() == 316 && reply[251] == 0x2b && reply[252] == 62 && reply[253] == 2 && reply[254] == 60,
         "option 43 wraps the 60-byte payload with the 2-byte sub-header");
-  check(reply[315] == 0xff, "END option");
+  check(reply.size() == 316 && reply[315] == 0xff, "END option");
 
   // --- Malformed and truncated packets: ignored, not parsed ---
   // The same cases the JNKPU Rust port tests (rejects_truncated_packets,
@@ -391,8 +390,10 @@ int main(int argc, char **argv) {
   // SK with a 12-byte nonce and a 128-bit tag. If this returns the CK, the
   // wire format is right — which is the only claim worth making.
   std::vector<uint8_t> bcorder(60);
-  memcpy(bcorder.data(), reordered.data() + 16, 44);   // body
-  memcpy(bcorder.data() + 44, reordered.data(), 16);   // MAC back to where RFC 3610 expects it
+  if (reordered.size() == 60) {
+    memcpy(bcorder.data(), reordered.data() + 16, 44);  // body
+    memcpy(bcorder.data() + 44, reordered.data(), 16);  // MAC back to where RFC 3610 expects it
+  }
 
   mbedtls_ccm_context ctx;
   mbedtls_ccm_init(&ctx);
