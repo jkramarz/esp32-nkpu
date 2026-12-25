@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -59,20 +60,20 @@ struct Object {
     auto it = members.find(name);
     return it == members.end() ? nullptr : it->second;
   }
-  ~Object() {
-    for (auto &[_, v] : members)
-      delete v;
-  }
 };
 
 struct Value {
   std::variant<std::monostate, bool, int, double, std::string> v;
+  Object *obj{nullptr};  // set when the value is an object
 
   Value() = default;
+  Value(const char *s) : v(std::string(s)) {}
   Value(std::string s) : v(std::move(s)) {}
   Value(int i) : v(i) {}
   Value(bool b) : v(b) {}
+  Value(double d) : v(d) {}
   Value(std::monostate) : v(std::monostate{}) {}
+  ~Value() { delete obj; }
 };
 
 // A recursive-descent JSON parser: objects, strings, integers, floats,
@@ -134,8 +135,14 @@ class Parser {
   Value *parse_value() {
     skip_ws();
     char c = peek();
-    if (c == '{')
-      return parse_object();
+    if (c == '{') {
+      // parse_object() allocates its own members; wrap the object in a Value
+      // so the caller only ever handles Values.
+      Object *obj = parse_object();
+      auto *v = new Value(std::monostate{});
+      v->obj = obj;
+      return v;
+    }
     if (c == '"')
       return new Value(parse_string());
     if (c == 't' || c == 'f' || c == 'n')
@@ -167,6 +174,8 @@ class Parser {
     return new Value(std::stoi(num));
   }
 
+  // The object is returned wrapped in a Value (see parse_value()); the
+  // members are owned by the Value, which the caller deletes.
   Object *parse_object() {
     expect('{');
     auto obj = new Object();
@@ -196,26 +205,38 @@ class Parser {
 
 // --- The ArduinoJson surface the component uses ---
 
-class JsonObjectConst {
- public:
-  JsonObjectConst(JsonStub::Object *o) : o_(o) {}
-  bool isNull() const { return o_ == nullptr; }
-
-  struct Member {
-    const char *name;
-    JsonStub::Value *value;
-  };
-  Member operator[](const char *name) const { return Member{name, find(name)}; }
-  JsonStub::Value *find(const char *name) const { return o_ ? o_->find(name) : nullptr; }
-};
-
 class JsonVariantConst {
  public:
-  explicit JsonVariantConst(JsonStub::Value *v) : v_(v) {}
+  JsonVariantConst(JsonStub::Value *v) : v_(v) {}
   bool isNull() const { return v_ == nullptr; }
   template<typename T> bool is() const;
-  const char *as<const char *>() const;
-  double as<double>() const;
+  template<typename T> T as() const;
+  // Assignment, for the stub's JsonObject: k["n"] = value.
+  JsonVariantConst &operator=(const char *s) {
+    if (v_ != nullptr)
+      v_->v = std::string(s);
+    return *this;
+  }
+  JsonVariantConst &operator=(int i) {
+    if (v_ != nullptr)
+      v_->v = i;
+    return *this;
+  }
+  JsonVariantConst &operator=(double d) {
+    if (v_ != nullptr)
+      v_->v = d;
+    return *this;
+  }
+  JsonVariantConst &operator=(bool b) {
+    if (v_ != nullptr)
+      v_->v = b;
+    return *this;
+  }
+  JsonVariantConst &operator=(std::string s) {
+    if (v_ != nullptr)
+      v_->v = std::move(s);
+    return *this;
+  }
 
  private:
   JsonStub::Value *v_;
@@ -233,35 +254,86 @@ template<typename T> bool JsonVariantConst::is() const {
   return false;
 }
 
-inline const char *JsonVariantConst::as<const char *>() const {
-  static std::map<const JsonStub::Value *, std::string> cache;
-  auto &s = cache[v_];
-  s = std::get<std::string>(v_->v);
-  return s.c_str();
+template<typename T> T JsonVariantConst::as() const {
+  if constexpr (std::is_same_v<T, const char *>) {
+    static std::map<const JsonStub::Value *, std::string> cache;
+    auto &s = cache[v_];
+    s = std::get<std::string>(v_->v);
+    return s.c_str();
+  } else {
+    if (std::holds_alternative<int>(v_->v))
+      return static_cast<T>(std::get<int>(v_->v));
+    return static_cast<T>(std::get<double>(v_->v));
+  }
 }
 
-inline double JsonVariantConst::as<double>() const {
-  if (std::holds_alternative<int>(v_->v))
-    return std::get<int>(v_->v);
-  return std::get<double>(v_->v);
-}
+class JsonObjectConst {
+ public:
+  JsonObjectConst(JsonStub::Object *o = nullptr) : o_(o) {}
+  bool isNull() const { return o_ == nullptr; }
 
+  struct Member {
+    const char *name;
+    JsonStub::Value *value;
+    // The component does JsonVariantConst v = k[name]; a Member converts to
+    // a variant through its value.
+    operator JsonVariantConst() const { return JsonVariantConst{value}; }
+  };
+  Member operator[](const char *name) const { return Member{name, find(name)}; }
+  JsonStub::Value *find(const char *name) const { return o_ ? o_->find(name) : nullptr; }
+
+ private:
+  JsonStub::Object *o_;
+};
+
+// The writable form, for serialize_key(): k["n"] = value.
+class JsonObject {
+ public:
+  JsonObject(JsonStub::Object *o = nullptr) : o_(o) {}
+  bool isNull() const { return o_ == nullptr; }
+
+  JsonVariantConst operator[](const char *name) const {
+    return JsonVariantConst{o_ ? o_->find(name) : nullptr};
+  }
+
+ private:
+  JsonStub::Object *o_;
+};
+
+// The component calls doc.as<JsonObjectConst>() and doc.as<JsonObject>(),
+// and doc["..."] for reading. ArduinoJson's overloads are distinguished by
+// their template argument; the stub dispatches on it with a helper at
+// namespace scope, since a class cannot have explicit specialisations.
+template<typename T> struct NkpuAsResult {
+  using type = JsonObjectConst;
+};
+template<> struct NkpuAsResult<JsonObject> {
+  using type = JsonObject;
+};
+
+// The document owns the parsed tree; the destructor deletes the members.
+// The constructor takes the wiping allocator the component passes; the stub
+// ignores it (the test never holds a private key in a document).
 class JsonDocument {
  public:
   JsonDocument() = default;
   explicit JsonDocument(JsonStub::Object *) : owned_(new JsonStub::Object()) {}
-  ~JsonDocument() { delete owned_; }
+  explicit JsonDocument(void *) : owned_(new JsonStub::Object()) {}
+  ~JsonDocument() { clear_(); }
 
   bool deserialize(const char *json, size_t) {
+    clear_();
     try {
       JsonStub::Parser parser(json);
       auto *v = parser.parse();
-      if (auto *obj = dynamic_cast<JsonStub::Object *>(v)) {
-        owned_ = obj;
-        return true;
+      if (v == nullptr || v->obj == nullptr) {
+        delete v;
+        return false;
       }
+      owned_ = v->obj;
+      v->obj = nullptr;  // the document owns it now
       delete v;
-      return false;
+      return true;
     } catch (...) {
       return false;
     }
@@ -269,26 +341,50 @@ class JsonDocument {
 
   template<typename T> bool is() const { return std::is_same_v<T, JsonStub::Object> && owned_ != nullptr; }
 
-  JsonObjectConst as<JsonObjectConst>() const { return JsonObjectConst{owned_}; }
-  JsonObjectConst operator[](const char *) const { return JsonObjectConst{owned_}; }
+  // The component calls doc.as<JsonObjectConst>() and doc.as<JsonObject>(),
+  // and doc["..."] for reading. The return type is dispatched through
+  // NkpuAsResult, above.
+  template<typename T> typename NkpuAsResult<T>::type as() const {
+    if constexpr (std::is_same_v<T, JsonObject>) {
+      return JsonObject{owned_};
+    } else {
+      return JsonObjectConst{owned_};
+    }
+  }
+  template<typename T> JsonObjectConst operator[](const char *) const { return JsonObjectConst{owned_}; }
+  template<typename T> JsonObject operator[](const char *) const { return JsonObject{owned_}; }
 
  private:
+  void clear_() {
+    if (owned_ == nullptr)
+      return;
+    for (auto &[_, v] : owned_->members)
+      delete v;
+    delete owned_;
+    owned_ = nullptr;
+  }
+
   JsonStub::Object *owned_{nullptr};
 };
 
-// The serializeJson()/measureJson() the component uses for /status and
-// serialize_key(): the test does not exercise them; stubs that produce a
-// marker string are enough to compile.
+// The serializeJson()/measureJson()/deserializeJson() the component uses for
+// /status and serialize_key(): the test does not exercise them; stubs that
+// produce a marker string are enough to compile.
 inline void serializeJson(JsonDocument &, std::string &out) { out = "{}"; }
 inline size_t measureJson(JsonDocument &) { return 2; }
 inline size_t serializeJson(JsonDocument &, const char *) { return 2; }
+inline bool deserializeJson(JsonDocument &doc, const char *json, size_t len) {
+  return doc.deserialize(json, len);
+}
 
-// ArduinoJson's Allocator, for the component's WipingAllocator.
+// ArduinoJson's Allocator, for the component's WipingAllocator. The real
+// ArduinoJson declares these as pure virtuals the component overrides; the
+// stub gives them bodies so the component's definitions match.
 class Allocator {
  public:
   virtual ~Allocator() = default;
   virtual void *allocate(size_t size) = 0;
-  virtual void deallocate(void *ptr) = 0;
+  virtual void *deallocate(void *ptr) = 0;
   virtual void *reallocate(void *ptr, size_t new_size) = 0;
 };
 

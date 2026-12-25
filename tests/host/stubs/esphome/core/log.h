@@ -2,4 +2,4 @@
 // esphome_stubs.h.
 #pragma once
 
-#include "../esphome_stubs.h"
+#include "esphome_stubs.h"

@@ -47,13 +47,18 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
 
   // The file is {"n": "...", "d": "...", "e": 65537}. Pull the two strings
   // out by hand: the test main does not link the JsonDocument stub, which is
-  // all the component's own parser needs.
+  // all the component's own parser needs. The writer puts a space after the
+  // colon; the members are base64url, which never contains a quote, so a
+  // simple scan between quotes works.
   auto member = [&json](const char *name) -> std::string {
-    std::string key = std::string("\"") + name + "\":\"";
+    std::string key = std::string("\"") + name + "\":";
     size_t start = json.find(key);
     if (start == std::string::npos)
       return {};
-    start += key.size();
+    start = json.find('"', start + key.size());
+    if (start == std::string::npos)
+      return {};
+    start++;
     size_t end = json.find('"', start);
     if (end == std::string::npos)
       return {};
@@ -61,6 +66,10 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
   };
 
   // base64url decode (the test key's members are base64url, no padding).
+  // The string is 344 chars for 256 bytes: 256 bytes need ceil(256/3)*4 =
+  // 344 base64 chars *with* padding, so the writer's output has no '=' but
+  // the length is already a multiple of 4 — the padding loop below must not
+  // add anything, and the decode must not stop at a spurious '='.
   auto b64 = [](const std::string &s) -> std::vector<uint8_t> {
     std::string b64 = s;
     for (char &c : b64) {
@@ -77,10 +86,14 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
     static bool init = false;
     if (!init) {
       std::memset(inv, -1, sizeof(inv));
-      for (int i = 0; i < 64; i++) {
-        int c = i < 26 ? 'A' + i : i < 52 ? 'a' + i : i < 62 ? '0' + i - 52 : i == 62 ? '+' : '/';
-        inv[static_cast<uint8_t>(c)] = static_cast<int8_t>(i);
-      }
+      for (int i = 0; i < 26; i++)
+        inv[static_cast<uint8_t>('A' + i)] = static_cast<int8_t>(i);
+      for (int i = 0; i < 26; i++)
+        inv[static_cast<uint8_t>('a' + i)] = static_cast<int8_t>(26 + i);
+      for (int i = 0; i < 10; i++)
+        inv[static_cast<uint8_t>('0' + i)] = static_cast<int8_t>(52 + i);
+      inv[static_cast<uint8_t>('+')] = 62;
+      inv[static_cast<uint8_t>('/')] = 63;
       init = true;
     }
     int val = 0, bits = -8;
@@ -89,13 +102,26 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
       if (c == '=')
         break;
       int8_t d = inv[static_cast<uint8_t>(c)];
-      if (d < 0)
+      if (d < 0) {
+        std::fprintf(stderr, "b64: bad char '%c' (0x%02x)\n", c, static_cast<unsigned char>(c));
         return {};
+      }
       val = (val << 6) | d;
       bits += 6;
-      if (bits >= 0) {
-        out[out_len++] = static_cast<uint8_t>((val >> bits) & 0xff);
+      if (bits >= 8) {
+        out[out_len++] = static_cast<uint8_t>((val >> (bits - 8)) & 0xff);
+        bits -= 8;
+        val &= (1u << bits) - 1;
       }
+    }
+    // The last group of 4 chars encodes the final 1 byte (256 = 85*3 + 1):
+    // after the loop, `bits` holds the leftover bits of that byte. The
+    // writer's base64url has no padding, so the final group's two trailing
+    // sextets are zero; `bits` ends at 4, not 6, because the last emitted
+    // byte consumed 8 of the group's bits and 4 remain for the final byte.
+    if (bits >= 4) {
+      out.push_back(static_cast<uint8_t>((val << (4 - bits)) & 0xff));
+      out_len++;
     }
     out.resize(out_len);
     return out;
@@ -103,11 +129,21 @@ bool read_test_key(const char *path, std::vector<uint8_t> &n, std::vector<uint8_
 
   std::string ns = member("n");
   std::string ds = member("d");
-  if (ns.empty() || ds.empty())
+  if (ns.empty() || ds.empty()) {
+    std::fprintf(stderr, "read_test_key: members missing or empty (json %zu bytes)\n", json.size());
     return false;
+  }
   n = b64(ns);
   d = b64(ds);
-  return !n.empty() && !d.empty();
+  if (n.empty() || d.empty()) {
+    std::fprintf(stderr, "read_test_key: base64 decode failed (n=%zu, d=%zu chars)\n", ns.size(), ds.size());
+    return false;
+  }
+  if (n.size() != 256 || d.size() != 256) {
+    std::fprintf(stderr, "read_test_key: decoded to the wrong size (n=%zu, d=%zu)\n", n.size(), d.size());
+    return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -157,7 +193,8 @@ int main(int argc, char **argv) {
       adm_b64.append(buf, got);
     std::fclose(f);
   }
-  // base64url -> bytes
+  // base64url -> bytes. Same decoder as the key's: 256 bytes of ciphertext
+  // is 344 base64url chars, the final group encoding 1 byte.
   std::string b64 = adm_b64;
   for (char &c : b64) {
     if (c == '-')
@@ -173,10 +210,14 @@ int main(int argc, char **argv) {
     static bool init = false;
     if (!init) {
       std::memset(inv, -1, sizeof(inv));
-      for (int i = 0; i < 64; i++) {
-        int c = i < 26 ? 'A' + i : i < 52 ? 'a' + i : i < 62 ? '0' + i - 52 : i == 62 ? '+' : '/';
-        inv[static_cast<uint8_t>(c)] = static_cast<int8_t>(i);
-      }
+      for (int i = 0; i < 26; i++)
+        inv[static_cast<uint8_t>('A' + i)] = static_cast<int8_t>(i);
+      for (int i = 0; i < 26; i++)
+        inv[static_cast<uint8_t>('a' + i)] = static_cast<int8_t>(26 + i);
+      for (int i = 0; i < 10; i++)
+        inv[static_cast<uint8_t>('0' + i)] = static_cast<int8_t>(52 + i);
+      inv[static_cast<uint8_t>('+')] = 62;
+      inv[static_cast<uint8_t>('/')] = 63;
       init = true;
     }
     int val = 0, bits = -8;
@@ -190,8 +231,14 @@ int main(int argc, char **argv) {
       }
       val = (val << 6) | dv;
       bits += 6;
-      if (bits >= 0)
-        adm.push_back(static_cast<uint8_t>((val >> bits) & 0xff));
+      if (bits >= 8) {
+        adm.push_back(static_cast<uint8_t>((val >> (bits - 8)) & 0xff));
+        bits -= 8;
+        val &= (1u << bits) - 1;
+      }
+    }
+    if (bits >= 4) {
+      adm.push_back(static_cast<uint8_t>((val << (4 - bits)) & 0xff));
     }
   }
   if (adm.size() != 256) {
@@ -200,7 +247,9 @@ int main(int argc, char **argv) {
   }
 
   // --- Build the DHCPv4 request, the way the JNKPU test does ---
-  std::vector<uint8_t> pkt(236 + 4 + 2 + 9 + 2 + 2 + 20 + 2 + 128 + 2 + 4 + 3 + 128 + 1, 0);
+  // 236 (BOOTP) + 4 (magic) + 2+9 (opt 60) + 2+20+2+128 (opt 43) + 2+4+3+128
+  // (opt 125) + 1 (END).
+  std::vector<uint8_t> pkt(236 + 4 + 2 + 9 + 2 + 20 + 2 + 128 + 2 + 4 + 3 + 128 + 1, 0);
   size_t i = 236;
   pkt[0] = 1;  // bootrequest
   pkt[1] = 1;  // ethernet
@@ -262,8 +311,11 @@ int main(int argc, char **argv) {
   // Erratum 1: the 12-byte header in front of CK.
   static constexpr uint8_t CK_HEADER[12] = {0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x20, 0x00, 0x00};
   std::vector<uint8_t> headered_ck;
-  headered_ck.insert(headered_ck.end(), CK_HEADER, CK_HEADER + 12);
-  headered_ck.insert(headered_ck.end(), plain.begin(), plain.begin() + 32);
+  if (plain.size() >= 32) {
+    headered_ck.reserve(44);
+    headered_ck.insert(headered_ck.end(), CK_HEADER, CK_HEADER + 12);
+    headered_ck.insert(headered_ck.end(), plain.begin(), plain.begin() + 32);
+  }
   check(headered_ck.size() == 44, "the headered CK is 44 bytes");
   check(std::equal(CK_HEADER, CK_HEADER + 12, headered_ck.begin()), "ERRATUM 1: the 12-byte header");
 
@@ -348,8 +400,8 @@ int main(int argc, char **argv) {
   static constexpr uint8_t ZERO[12] = {};
   ret = mbedtls_ccm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, sk, 256);
   if (ret == 0)
-    ret = mbedtls_ccm_decrypt_and_tag(&ctx, 44, ZERO, sizeof(ZERO), nullptr, 0, bcorder.data() + 44, 16,
-                                      bcorder.data(), recovered.data());
+    ret = mbedtls_ccm_auth_decrypt(&ctx, 44, ZERO, sizeof(ZERO), nullptr, 0, bcorder.data(), recovered.data(),
+                                   bcorder.data() + 44, 16);
   mbedtls_ccm_free(&ctx);
   check(ret == 0, "the client's AES-CCM decrypt succeeds");
   check(std::equal(CK_HEADER, CK_HEADER + 12, recovered.begin()), "the client recovers the headered CK");
