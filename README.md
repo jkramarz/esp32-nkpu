@@ -36,7 +36,7 @@ components/nkpu_server/   the ESPHome component
   __init__.py, entities, actions, conditions, buttons
 example/                  the three key-storage setups + secrets template
 client/                   Windows client: certificate template + setup/verify scripts
-                          (from the JNKPU-standalone fork, Alice Haap)
+                          (translated from Alice Haap's JNKPU-standalone fork)
 docs/client-setup.md      the client walkthrough, with origin and author notes
 tests/host/               the protocol check without a device (see tests/host/README.md)
 docs/design.md            what differs from esp32-tang, and the testing plan

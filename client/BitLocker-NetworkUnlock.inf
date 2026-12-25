@@ -1,6 +1,7 @@
 ; certreq.exe -new BitLocker-NetworkUnlock.inf BitLocker-NetworkUnlock.cer
-; From the JNKPU-standalone fork (Alice Haap), verbatim.
-; Falls certreq meckert: KeySpec=1 in [NewRequest] versuchen (alter Errata-Hinweis).
+; Current CNG variant from the Microsoft docs.
+; Translated from the German comments in Alice Haap's JNKPU-standalone fork
+; (1.2.0): if certreq complains, try KeySpec=1 in [NewRequest] (old errata note).
 [NewRequest]
 Subject="CN=BitLocker Network Unlock certificate"
 ProviderType=0

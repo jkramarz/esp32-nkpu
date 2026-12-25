@@ -7,13 +7,14 @@ The client side of this project: how to make a Windows machine ask an NKPU serve
 > [`client/`](../client/) come from the [JNKPU-standalone](https://github.com/Al1c3-1337/JNKPU)
 > fork of [JNKPU](https://github.com/iprice/JNKPU) by **Alice Haap** (fork version 1.2.0),
 > which documents the no-domain recipe verified end-to-end against a Windows 11
-> workstation. The scripts are included verbatim from that fork. The original
-> MS-NKPU protocol work and the errata credits go to **Iain Price** (original
-> JNKPU) and **Edgar Olougouna** (Microsoft), who documented the protocol
-> deviations the spec omits. The walkthrough below is adapted for pointing the
-> client at an ESP32 server instead of a Linux one. Upstream's caveat, passed
-> on: MS-NKPU may raise patent issues with commercial redistribution — read the
-> Microsoft Open Specifications Promise yourself.
+> workstation. The scripts are translated from that fork's German originals; the
+> registry keys, certutil invocations and policy values are unchanged. The
+> original MS-NKPU protocol work and the errata credits go to **Iain Price**
+> (original JNKPU) and **Edgar Olougouna** (Microsoft), who documented the
+> protocol deviations the spec omits. The walkthrough below is adapted for
+> pointing the client at an ESP32 server instead of a Linux one. Upstream's
+> caveat, passed on: MS-NKPU may raise patent issues with commercial
+> redistribution — read the Microsoft Open Specifications Promise yourself.
 
 **Before you start: have the BitLocker recovery key somewhere offline.** From here
 on you are editing `HKLM\SOFTWARE\Policies\Microsoft\FVE`. The fallback stays
