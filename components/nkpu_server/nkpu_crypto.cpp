@@ -5,6 +5,7 @@
 #include <memory>
 
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/ccm.h>
 #include <mbedtls/md.h>
@@ -225,7 +226,7 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
   // the modulus, and the private exponent must be a valid size.
   mbedtls_rsa_context rsa;
   rsa_init_v15(rsa);
-  int ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &e, &d);
+  int ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &d, &e);
   if (ret == 0)
     ret = mbedtls_rsa_complete(&rsa);
   if (ret == 0)
@@ -297,13 +298,25 @@ KeyInfo key_info(const NkpuKey &key) {
 
 // --- RSA PKCS#1 v1.5 decryption ---
 
-/// Decrypts one block without a random generator: there is no blinding, and
-/// mbedTLS reports invalid padding explicitly (MBEDTLS_ERR_RSA_INVALID_PADDING)
-/// rather than the rsa crate's implicit rejection that JNKPU's crypto.rs
-/// documents; the exact-length check by the caller restores the JNKPU
-/// behaviour of failing the unlock on malformed input. The RSA context and
-/// its MPIs are about a kilobyte of stack in total, which the lwIP tcpip
-/// thread has.
+namespace {
+
+/// The RNG for blinding: mbedTLS 3.x rejects a NULL f_rng in the private
+/// operation (blinding is mandatory there), so every decrypt needs one.
+/// esp_fill_random() is the hardware RNG on ESP32; the host test stubs it
+/// with getrandom(2).
+int fill_random(void *, unsigned char *output, size_t len) {
+  esp_fill_random(output, len);
+  return 0;
+}
+
+}  // namespace
+
+/// Decrypts one block with blinded exponentiation. mbedTLS reports invalid
+/// padding explicitly (MBEDTLS_ERR_RSA_INVALID_PADDING) rather than the rsa
+/// crate's implicit rejection that JNKPU's crypto.rs documents; the
+/// exact-length check by the caller restores the JNKPU behaviour of failing
+/// the unlock on malformed input. The RSA context and its MPIs are about a
+/// kilobyte of stack in total, which the lwIP tcpip thread has.
 int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len, std::vector<uint8_t> &out) {
   if (len != KEY_BYTES)
     return MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
@@ -322,7 +335,7 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
   if (ret == 0)
     ret = mbedtls_mpi_read_binary(&d, key.d, KEY_BYTES);
   if (ret == 0)
-    ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &e, &d);
+    ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &d, &e);
   if (ret == 0)
     ret = mbedtls_rsa_complete(&rsa);
 
@@ -330,16 +343,13 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
   // bad padding. mbedTLS reports invalid padding explicitly
   // (MBEDTLS_ERR_RSA_INVALID_PADDING), and the length check below catches a
   // structurally valid but wrong-length block; either way the caller fails
-  // the unlock. mbedtls 3.x takes the output buffer as the fourth argument;
-  // 2.x takes it as the last. The host test builds against 2.28, the
-  // component against ESP-IDF's 3.x, so the call is written for both with
-  // a small shim.
+  // the unlock.
   std::vector<uint8_t> plain(KEY_BYTES);
   size_t plain_len = KEY_BYTES;
   if (ret == 0) {
     // mbedTLS 3.x (what ESP-IDF and ESPHome ship): no mode parameter, the
-    // output buffer is the sixth argument.
-    ret = mbedtls_rsa_pkcs1_decrypt(&rsa, nullptr, nullptr, &plain_len, ciphertext, plain.data(), KEY_BYTES);
+    // output buffer is the sixth argument, and the RNG is not optional.
+    ret = mbedtls_rsa_pkcs1_decrypt(&rsa, &fill_random, nullptr, &plain_len, ciphertext, plain.data(), KEY_BYTES);
   }
 
   mbedtls_platform_zeroize(&d, sizeof(d));
@@ -358,6 +368,8 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
     ESP_LOGW(TAG, "Bad padding in payload (decrypted to %u bytes, expected 64)", static_cast<unsigned>(plain_len));
     return MBEDTLS_ERR_RSA_INVALID_PADDING;
   }
+  // plain was sized for the full RSA block; hand back exactly the plaintext.
+  plain.resize(plain_len);
   out = std::move(plain);
   return 0;
 }
