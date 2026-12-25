@@ -35,6 +35,9 @@ components/nkpu_server/   the ESPHome component
   http_handler.h/.cpp     the management endpoints (esp32-tang's)
   __init__.py, entities, actions, conditions, buttons
 example/                  the three key-storage setups + secrets template
+client/                   Windows client: certificate template + setup/verify scripts
+                          (from the JNKPU-standalone fork, Alice Haap)
+docs/client-setup.md      the client walkthrough, with origin and author notes
 tests/host/               the protocol check without a device (see tests/host/README.md)
 docs/design.md            what differs from esp32-tang, and the testing plan
 ```
@@ -48,7 +51,9 @@ esphome run example/nkpu-ram.yaml --device /dev/ttyUSB0
 
 Generate the key, provision it, and point a BitLocker client at the network — the
 [esp32-tang README](../esp32-tang/README.md) covers the storage setups and the Home
-Assistant side; [docs/design.md](docs/design.md) covers what differs here. The key itself:
+Assistant side; [docs/design.md](docs/design.md) covers what differs here;
+[docs/client-setup.md](docs/client-setup.md) is the Windows client walkthrough
+(from the JNKPU-standalone fork, with its scripts in `client/`). The key itself:
 
 ```bash
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out nkpu-key.pem
