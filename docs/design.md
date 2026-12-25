@@ -1,7 +1,7 @@
 # ESPHome external component: nkpu_server
 
 Status: implemented; not yet run on hardware. This document covers only what
-differs from [esp32-tang's design doc](../../esp32-tang/docs/esphome-component.md) — that
+differs from [esp32-tang's design doc](https://github.com/Stunkymonkey/esp32-tang/blob/main/docs/esphome-component.md) — that
 one covers everything shared (key storage, activation, auth backoff, the HTTP
 handler's behaviour against `web_server_base`, stack sizes, wiping secrets from
 RAM). What follows is the NKPU protocol itself and the deltas.
@@ -9,7 +9,7 @@ RAM). What follows is the NKPU protocol itself and the deltas.
 ## The protocol
 
 MS-NKPU ([spec](https://msdn.microsoft.com/en-us/library/hh537327.aspx)), ported from
-[JNKPU](../JNKPU/README.md). A BitLocker client (TPM + wired network + PXE) boots and
+[JNKPU](https://github.com/iprice/JNKPU/blob/master/README.md). A BitLocker client (TPM + wired network + PXE) boots and
 sends a DHCP request whose vendor class is `BITLOCKER`, carrying CK+SK (64 bytes)
 encrypted with the server's RSA-2048 public key (PKCS#1 v1.5, exactly 256 bytes):
 
