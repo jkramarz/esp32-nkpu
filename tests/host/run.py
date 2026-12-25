@@ -14,20 +14,22 @@ Usage (from this repository's root):
 
     python3 tests/host/run.py
 
-Dependencies: a C++ compiler, Python's `cryptography` package, and an
-ESP-IDF checkout (set IDF_PATH, or pass --idf-path).
+Dependencies: C and C++ compilers, `ar`, Python's `cryptography` package,
+and an ESP-IDF checkout (set IDF_PATH, or pass --idf-path).
 """
 
 import argparse
 import base64
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parents[2]
 COMPONENT = REPO / "components" / "nkpu_server"
 STUBS = Path(__file__).resolve().parent / "stubs"
 
@@ -49,23 +51,24 @@ def find_idf(args_idf: str | None) -> Path:
         candidates.append(Path(os.environ["IDF_PATH"]))
     candidates += [Path.home() / "esp" / "esp-idf", Path("/opt/esp-idf")]
     for c in candidates:
-        if (c / "components" / "mbedtls").is_dir():
+        if (c / "components" / "mbedtls" / "mbedtls").is_dir():
             return c
     sys.exit("No ESP-IDF found. Set IDF_PATH or pass --idf-path.")
 
 
 def build(idf: Path, out_dir: Path, cc: str) -> Path:
     """Compiles the modules under test plus the test main, into one binary."""
-    mbedtls = idf / "components" / "mbedtls"
+    # The mbedTLS sources live one level deeper than the component wrapper:
+    # <idf>/components/mbedtls/mbedtls.
+    mbedtls = idf / "components" / "mbedtls" / "mbedtls"
     defines = [
-        "-DMBEDTLS_CONFIG_FILE=<mbedtls_config.h>",
-        "-DMBEDTLS_USER_CONFIG_FILE=<nkpu_test_config.h>",
+        "-DMBEDTLS_CONFIG_FILE=<mbedtls/mbedtls_config.h>",
     ]
     includes = [
         STUBS,
         COMPONENT,
-        idf / "components" / "mbedtls" / "include",
-        mbedtls,  # for the config headers
+        mbedtls / "include",
+        mbedtls,
     ]
 
     binary = out_dir / "nkpu_test"
@@ -77,9 +80,9 @@ def build(idf: Path, out_dir: Path, cc: str) -> Path:
     cmd += [str(s) for s in SOURCES]
 
     # Link against the mbedTLS ESP-IDF ships. A plain checkout has no
-    # prebuilt libraries, so build the crypto subset here from its sources.
+    # prebuilt libraries, so build the crypto stack here from its sources.
     lib_dir = out_dir / "mbedcrypto"
-    build_mbedcrypto(mbedtls, lib_dir, cc)
+    build_mbedcrypto(mbedtls, lib_dir)
     cmd += [f"-L{lib_dir}", "-lmbedcrypto", "-o", str(binary)]
 
     print("Compiling the modules under test...")
@@ -87,38 +90,31 @@ def build(idf: Path, out_dir: Path, cc: str) -> Path:
     return binary
 
 
-def build_mbedcrypto(mbedtls: Path, out: Path, cc: str) -> None:
-    """Compiles the mbedTLS files the test needs, straight from the sources.
+def build_mbedcrypto(mbedtls: Path, out: Path) -> None:
+    """Compiles mbedTLS's crypto stack from the ESP-IDF checkout's sources.
 
-    Only the subset the component touches: MPI, big integer helpers, RSA
-    PKCS#1 v1.5, CCM, AES, GCM, SHA, MD, base64, platform_util, and their
-    dependencies. Compiled one file at a time so a missing piece is obvious.
+    Everything in library/ except the pieces that need an RTOS or a
+    hardware RNG, in parallel, one process per file, so a missing piece is
+    obvious. The 3.x sources are C: they go through a C compiler
+    (cc -std=c11), not the C++ one -- g++ fails on, for example, bignum.c.
     """
     out.mkdir(parents=True, exist_ok=True)
-    src = mbedtls
-    files = [
-        "library/bignum_core.c", "library/bignum_mod.c", "library/bignum_mod_raw.c",
-        "library/mpi.c",
-        "library/rsa.c", "library/rsa_internal.c",
-        "library/ccm.c", "library/gcm.c", "library/aes.c", "library/aesni.c",
-        "library/sha1.c", "library/sha256.c", "library/sha512.c", "library/md.c",
-        "library/md_helper.c", "library/platform_util.c",
-        "library/base64.c", "library/bn_mul.c", "library/bn_mult.c",
-    ]
-    objs = []
-    for f in files:
-        p = src / f
-        if not p.is_file():
-            continue
+    exclude = re.compile(r"/(hal|persistent|psa_crypto_se|hub_file)")
+    sources = [p for p in sorted((mbedtls / "library").glob("*.c")) if not exclude.search(str(p))]
+    print("Compiling the mbedTLS crypto stack (%d files)..." % len(sources))
+
+    def compile_one(p: Path) -> None:
         obj = out / (p.stem + ".o")
         subprocess.run(
-            [cc, "-c", "-O1", "-I" + str(src / "include"), "-I" + str(src),
-             "-DMBEDTLS_CONFIG_FILE=<mbedtls_config.h>",
-             "-DMBEDTLS_USER_CONFIG_FILE=<nkpu_test_config.h>",
-             "-I" + str(STUBS), str(p), "-o", str(obj)],
-            check=True,
-        )
-        objs.append(obj)
+            ["cc", "-c", "-O1", "-g", "-std=c11",
+             "-I" + str(mbedtls / "include"), "-I" + str(mbedtls), "-I" + str(mbedtls / "library"),
+             "-DMBEDTLS_CONFIG_FILE=<mbedtls/mbedtls_config.h>",
+             str(p), "-o", str(obj)],
+            check=True)
+
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        list(pool.map(compile_one, sources))
+    objs = [out / (p.stem + ".o") for p in sources]
     subprocess.run(["ar", "rcs", str(out / "libmbedcrypto.a"), *map(str, objs)], check=True)
 
 

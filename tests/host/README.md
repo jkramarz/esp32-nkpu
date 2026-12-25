@@ -30,8 +30,9 @@ python3 tests/host/run.py --idf-path ~/esp/esp-idf
 cd ../esp32-tang && nix develop -c bash -c 'cd ../esp32-nkpu && python3 tests/host/run.py'
 ```
 
-Needs a C++ compiler, Python's `cryptography`, and an ESP-IDF checkout (its
-`components/mbedtls` is built from source by the test). On a NixOS host,
+Needs C and C++ compilers, `ar`, Python's `cryptography`, and an ESP-IDF
+checkout (its `components/mbedtls` is built from source by the test). On a
+NixOS host,
 `nix shell nixpkgs#gcc nixpkgs#python3` plus the flake's `esp-idf-full` works;
 inside esp32-tang's `nix develop`, `IDF_PATH` is already set.
 

@@ -7,14 +7,6 @@ set -eu
 cd "$(dirname "$0")/../.."
 
 IDF=${IDF_PATH:-$HOME/esp/esp-idf}
-# Prefer the framework ESPHome already downloaded under
-# C:\Users\lenwe\Documents\esphome\.esphome\idf\frameworks\<version>: same
-# mbedTLS the real builds use. Visible in WSL as /mnt/c/...
-ESPHOME_IDF=/mnt/c/Users/lenwe/Documents/esphome/.esphome/idf/frameworks
-if [ -d "$ESPHOME_IDF" ]; then
-  latest=$(ls "$ESPHOME_IDF" | sort -V | tail -1)
-  [ -n "$latest" ] && IDF="$ESPHOME_IDF/$latest"
-fi
 MBEDTLS="$IDF/components/mbedtls/mbedtls"
 if [ ! -f "$MBEDTLS/include/mbedtls/build_info.h" ]; then
   echo "No ESP-IDF mbedTLS at $MBEDTLS. Set IDF_PATH, or clone:"

@@ -1,17 +1,13 @@
 # Validate the esp32-nkpu example configurations with ESPHome.
 #
-# Runs `esphome config` on each example under esphome/, using the examples'
-# own secrets (the example secrets.yaml.example is copied to secrets.yaml if
-# missing, with placeholder values, since the examples only need the file to
-# exist for `config` validation — no device is contacted).
+# Runs `esphome config` (via uvx) on each example under example/, using the
+# examples' own secrets (the example secrets.yaml.example is copied to
+# secrets.yaml if missing, with placeholder values, since the examples only
+# need the file to exist for `config` validation — no device is contacted).
 set -eu
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."
 
-ESP_DIR=/mnt/c/Users/lenwe/Documents/esphome
-EX=$ESP_DIR/../esp32-nkpu/example
-if [ ! -d "$EX" ]; then
-  EX=/mnt/c/Users/lenwe/Documents/esp32-nkpu/example
-fi
+EX=$PWD/example
 
 for yaml in "$EX"/nkpu-*.yaml; do
   name=$(basename "$yaml")
@@ -29,5 +25,5 @@ ota_password: "placeholder"
 nkpu_admin_token: "placeholder"
 EOF
   fi
-  (cd "$ESP_DIR" && uvx esphome config "$EX/$name" 2>&1 | tail -25)
+  uvx esphome config "$EX/$name" 2>&1 | tail -25
 done
