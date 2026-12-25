@@ -4,8 +4,8 @@
 (MS-NKPU) requests on UDP 67/547, so Windows clients with a TPM, a wired network and PXE
 boot can release their BitLocker keys over the network while they are on the trusted
 network — no PIN, no recovery key, no domain, no Windows Server. It is the ESP32 sibling of
-[esp32-tang](../esp32-tang/README.md): the same key storage, activation and Home Assistant
-machinery, with the MS-NKPU protocol ported from [JNKPU](../JNKPU/README.md).
+[esp32-tang](https://github.com/Stunkymonkey/esp32-tang/): the same key storage, activation and Home Assistant
+machinery, with the MS-NKPU protocol ported from [JNKPU](https://github.com/iprice/JNKPU/).
 
 - **Protocol:** DHCPv4 (option 60 `BITLOCKER`, option 43 + option 125) and DHCPv6
   (options 16 + 17), with all three of the protocol's undocumented errata the JNKPU
@@ -50,7 +50,7 @@ esphome run example/nkpu-ram.yaml --device /dev/ttyUSB0
 ```
 
 Generate the key, provision it, and point a BitLocker client at the network — the
-[esp32-tang README](../esp32-tang/README.md) covers the storage setups and the Home
+[esp32-tang README](https://github.com/Stunkymonkey/esp32-tang/) covers the storage setups and the Home
 Assistant side; [docs/design.md](docs/design.md) covers what differs here;
 [docs/client-setup.md](docs/client-setup.md) is the Windows client walkthrough
 (from the JNKPU-standalone fork, with its scripts in `client/`). The key itself:
