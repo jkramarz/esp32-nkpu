@@ -34,7 +34,7 @@ template<typename T> struct ScopedWipe {
 class WipingAllocator : public ArduinoJson::Allocator {
  public:
   void *allocate(size_t size) override;
-  void deallocate(void *ptr) override;
+  void *deallocate(void *ptr) override;
   void *reallocate(void *ptr, size_t new_size) override;
 
   static WipingAllocator *instance();

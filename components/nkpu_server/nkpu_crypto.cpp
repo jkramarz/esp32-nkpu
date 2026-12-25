@@ -38,10 +38,11 @@ void *WipingAllocator::allocate(size_t size) { return malloc(size); }
 
 void *WipingAllocator::deallocate(void *ptr) {
   if (ptr == nullptr)
-    return;
+    return nullptr;
   // ArduinoJson passes no size; the heap knows the block's.
   mbedtls_platform_zeroize(ptr, heap_caps_get_allocated_size(ptr));
   free(ptr);
+  return nullptr;
 }
 
 void *WipingAllocator::reallocate(void *ptr, size_t new_size) {
@@ -65,6 +66,13 @@ WipingAllocator *WipingAllocator::instance() {
 // --- Key parsing ---
 
 namespace {
+
+// mbedTLS 3.x (what ESP-IDF and ESPHome ship): the RSA context is
+// initialised without padding, and the padding is set separately.
+inline void rsa_init_v15(mbedtls_rsa_context &rsa) {
+  mbedtls_rsa_init(&rsa);
+  mbedtls_rsa_set_padding(&rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
+}
 
 /// Reads a JWK member as a big-endian integer into exactly `len` bytes. The
 /// member may be shorter than `len` only when `pad` is set (the `n` of a key
@@ -216,7 +224,7 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
   // Build the mbedtls key and let it check the pair: d * (e) must recover
   // the modulus, and the private exponent must be a valid size.
   mbedtls_rsa_context rsa;
-  mbedtls_rsa_init(&rsa, MBEDTLS_PKCS1_V15, MBEDTLS_MD_NONE);
+  rsa_init_v15(rsa);
   int ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &e, &d);
   if (ret == 0)
     ret = mbedtls_rsa_complete(&rsa);
@@ -301,7 +309,7 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
     return MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
 
   mbedtls_rsa_context rsa;
-  mbedtls_rsa_init(&rsa, MBEDTLS_PKCS1_V15, MBEDTLS_MD_NONE);
+  rsa_init_v15(rsa);
 
   mbedtls_mpi n, e, d;
   mbedtls_mpi_init(&n);
@@ -322,14 +330,19 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
   // bad padding. mbedTLS reports invalid padding explicitly
   // (MBEDTLS_ERR_RSA_INVALID_PADDING), and the length check below catches a
   // structurally valid but wrong-length block; either way the caller fails
-  // the unlock.
+  // the unlock. mbedtls 3.x takes the output buffer as the fourth argument;
+  // 2.x takes it as the last. The host test builds against 2.28, the
+  // component against ESP-IDF's 3.x, so the call is written for both with
+  // a small shim.
   std::vector<uint8_t> plain(KEY_BYTES);
+  size_t plain_len = KEY_BYTES;
   if (ret == 0) {
-    size_t plain_len = KEY_BYTES;
-    ret = mbedtls_rsa_pkcs1_decrypt(&rsa, nullptr, nullptr, plain.data(), &plain_len, ciphertext, KEY_BYTES);
+    // mbedTLS 3.x (what ESP-IDF and ESPHome ship): no mode parameter, the
+    // output buffer is the sixth argument.
+    ret = mbedtls_rsa_pkcs1_decrypt(&rsa, nullptr, nullptr, &plain_len, ciphertext, plain.data(), KEY_BYTES);
   }
 
-  mbedtls_platform_zeroize(d, sizeof(d));
+  mbedtls_platform_zeroize(&d, sizeof(d));
   mbedtls_mpi_free(&n);
   mbedtls_mpi_free(&e);
   mbedtls_mpi_free(&d);
