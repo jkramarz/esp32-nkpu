@@ -13,6 +13,13 @@
 // bytes and get bytes back. A port of JNKPU's crypto.rs (rsa + ccm crates)
 // onto mbedTLS.
 //
+// Requires mbedTLS 4 (ESP-IDF 6; ESPHome 2026.12+): the legacy RSA/CCM
+// declarations live under mbedtls/private/ behind MBEDTLS_ALLOW_PRIVATE_ACCESS
+// and MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS (the .cpp defines both before any
+// mbedtls include), and mbedTLS 4 dropped mbedtls_rsa_import/complete and
+// deduce_primes -- rsa_fill_context derives the CRT parameters from (n, e, d)
+// itself.
+//
 // Not thread-safe by itself: the key is read-only once provisioned, and the
 // owner's mutex guards everything around these calls.
 

@@ -10,9 +10,11 @@ machinery, with the MS-NKPU protocol ported from [JNKPU](https://github.com/ipri
 > **Developed with LLMs.** This project — the ESPHome component, its tests and its
 > documentation — was written with the help of large language models (OpenCode and Qwen4
 > running on Bazalt). Host-side tests cover the protocol and the RSA/CCM round trip (see
-> [tests/host](tests/host/README.md)); the NVS key store and the firmware itself have not
-> run on a device. It is an experimental project that protects BitLocker network-unlock
-> keys: read the code and the [design](docs/design.md) before you rely on it.
+> [tests/host](tests/host/README.md)); the firmware has additionally been run on an
+> ESP32-C3 SuperMini — boot, Wi-Fi, management, the full unlock pipeline and NVS key
+> persistence are verified on the board — but not yet against a real BitLocker client. It
+> is an experimental project that protects BitLocker network-unlock keys: read the code
+> and the [design](docs/design.md) before you rely on it.
 
 - **Protocol:** DHCPv4 (option 60 `BITLOCKER`, option 43 + option 125) and DHCPv6
   (options 16 + 17), with all three of the protocol's undocumented errata the JNKPU
@@ -30,6 +32,21 @@ machinery, with the MS-NKPU protocol ported from [JNKPU](https://github.com/ipri
   BitLocker clients; the AP must flood the broadcast to it (no client isolation, no
   broadcast suppression). The examples use Wi-Fi; wired Ethernet (`esp32_eth`) is also
   supported for a more deterministic setup — see [docs/design.md](docs/design.md).
+
+## Requirements
+
+- **ESPHome 2026.12 or newer** — the first release whose default ESP-IDF framework
+  (6.1.1, with mbedTLS 4.1.1) provides what the component needs. Tested with
+  ESPHome 2026.12.2.
+- **ESP-IDF 6.x / mbedTLS 4.** The component uses the legacy RSA/CCM APIs from
+  `mbedtls/private/`, and mbedTLS 4 removed `mbedtls_rsa_import`/`complete` and
+  `deduce_primes`; the component derives the CRT parameters from (n, e, d) itself
+  (`nkpu_crypto.cpp`, `rsa_fill_context`). The mbedTLS 3.x path is gone.
+- **sdkconfig:** re-enable the legacy modules — ESPHome's default sdkconfig (IDF 6)
+  turns them off. The example YAMLs carry the needed options:
+  `CONFIG_MBEDTLS_CCM_C: "y"` and `CONFIG_MBEDTLS_RSA_C: "y"`.
+- Verified on an ESP32-C3 SuperMini (`nologo_esp32c3_super_mini`); the RAM example
+  also builds for `esp32dev`.
 
 ## Layout
 
@@ -69,9 +86,12 @@ openssl pkcs8 -topk8 -nocrypt -in nkpu-key.pem -outform DER -out nkpu.key   # no
 openssl rsa -in nkpu-key.pem -noout -text   # check "Private-Key: (2048 bit)"
 ```
 
-> **Not run on hardware yet.** The protocol code is a direct port of JNKPU's packet layouts
-> and crypto, checked by the host-side test in `tests/host/` against the same mbedTLS the
-> ESP32 build uses; the lwIP and NVS wiring is not. See the testing plan in
+> **Run on hardware** (2026-12-26, ESP32-C3 SuperMini): boot, Wi-Fi, HTTP management, the
+> UDP listeners and the full unlock pipeline are verified on the board — provision,
+> activate, an NKPU request unlocking through the `nkpu_unlock` worker task, and the
+> reply's wire format checked from a LAN capture. The lwIP and NVS wiring ran too: the
+> NVS key store survives a cold boot and auto-activates. Not yet tested against a real
+> BitLocker client; IPv6 replies are not wired up. See the testing plan in
 > [docs/design.md](docs/design.md) before trusting it with a real disk.
 
 ## License
