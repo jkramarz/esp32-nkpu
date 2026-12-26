@@ -9,17 +9,11 @@
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-// mbedTLS 4 gates the legacy GCM/HMAC declarations behind these macros and
-// hides struct members; 3.x ignores them (see nkpu_crypto.cpp).
+// mbedTLS 4 moved the legacy headers under mbedtls/private/ and gates their
+// declarations behind these macros (see nkpu_crypto.cpp).
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
-// mbedTLS 4 moved the legacy headers under mbedtls/private/ (see
-// nkpu_crypto.cpp).
-#if __has_include(<mbedtls/gcm.h>)
-#include <mbedtls/gcm.h>
-#else
 #include <mbedtls/private/gcm.h>
-#endif
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 

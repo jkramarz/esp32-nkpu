@@ -6,33 +6,18 @@
 
 #include <esp_heap_caps.h>
 #include <esp_random.h>
-// mbedTLS 4 (ESP-IDF 6) gates its legacy MPI/GCM/HMAC declarations behind
-// MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS and hides rsa_context members behind
-// MBEDTLS_ALLOW_PRIVATE_ACCESS; mbedTLS 3.x, which the host test builds
-// against, knows neither macro. Define both in every translation unit that
-// touches the legacy API so the declaration view is uniform.
+// mbedTLS 4 (ESP-IDF 6) moved the legacy crypto headers under
+// mbedtls/private/ and gates their declarations: MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+// for the MPI functions, MBEDTLS_ALLOW_PRIVATE_ACCESS for the rsa_context
+// members. Define both before any mbedtls include, in every translation unit
+// that touches the legacy API, so the declaration view is uniform.
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 #define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 #include <mbedtls/base64.h>
-// mbedTLS 4 moved the legacy crypto headers under mbedtls/private/; 3.x
-// still exposes them publicly.
-#if __has_include(<mbedtls/ccm.h>)
-#include <mbedtls/ccm.h>
-#else
-#include <mbedtls/private/ccm.h>
-#endif
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
-#if __has_include(<mbedtls/rsa.h>)
-// 3.x: mbedtls_rsa_import()/complete() build a context from raw N/E/D.
-#define NKPU_RSA_HAS_IMPORT_COMPLETE 1
-#include <mbedtls/rsa.h>
-#else
-// 4.x: import/complete are gone and private operations require the CRT
-// parameters, so the component derives P/Q from (N, E, D) itself.
-#define NKPU_RSA_HAS_IMPORT_COMPLETE 0
+#include <mbedtls/private/ccm.h>
 #include <mbedtls/private/rsa.h>
-#endif
 
 #include "esphome/core/log.h"
 
@@ -89,14 +74,12 @@ WipingAllocator *WipingAllocator::instance() {
 
 namespace {
 
-// Both mbedTLS generations initialise the context without padding; the
-// padding is set separately.
+// The RSA context is initialised without padding; the padding is set
+// separately.
 inline void rsa_init_v15(mbedtls_rsa_context &rsa) {
   mbedtls_rsa_init(&rsa);
   mbedtls_rsa_set_padding(&rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
 }
-
-#if !NKPU_RSA_HAS_IMPORT_COMPLETE
 
 /// Port of mbedTLS 3.x's mbedtls_rsa_deduce_primes() (library/
 /// rsa_alt_helpers.c, Apache-2.0 OR GPL-2.0-or-later), which mbedTLS 4
@@ -257,8 +240,6 @@ int rsa_fill_context(mbedtls_rsa_context &rsa, const mbedtls_mpi &n, const mbedt
   return ret;
 }
 
-#endif  // !NKPU_RSA_HAS_IMPORT_COMPLETE
-
 /// Reads a JWK member as a big-endian integer into exactly `len` bytes. The
 /// member may be shorter than `len` only when `pad` is set (the `n` of a key
 /// whose base64 drops leading zero bytes), in which case it is left-padded
@@ -410,14 +391,7 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
   // the modulus, and the private exponent must be a valid size.
   mbedtls_rsa_context rsa;
   rsa_init_v15(rsa);
-  int ret = 0;
-#if NKPU_RSA_HAS_IMPORT_COMPLETE
-  ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &d, &e);
-  if (ret == 0)
-    ret = mbedtls_rsa_complete(&rsa);
-#else
-  ret = rsa_fill_context(rsa, n, e, d);
-#endif
+  int ret = rsa_fill_context(rsa, n, e, d);
   if (ret == 0)
     ret = mbedtls_rsa_check_privkey(&rsa);
   if (ret != 0) {
@@ -523,15 +497,8 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
     ret = mbedtls_mpi_lset(&e, 65537);
   if (ret == 0)
     ret = mbedtls_mpi_read_binary(&d, key.d, KEY_BYTES);
-#if NKPU_RSA_HAS_IMPORT_COMPLETE
-  if (ret == 0)
-    ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &d, &e);
-  if (ret == 0)
-    ret = mbedtls_rsa_complete(&rsa);
-#else
   if (ret == 0)
     ret = rsa_fill_context(rsa, n, e, d);
-#endif
 
   // The plaintext must be exactly 64 bytes (CK+SK); any other length means
   // bad padding. mbedTLS reports invalid padding explicitly

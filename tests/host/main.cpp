@@ -12,9 +12,14 @@
 #include <string>
 #include <vector>
 
-#include <mbedtls/ccm.h>
+// mbedTLS 4 moved the legacy headers under mbedtls/private/ and gates their
+// declarations (see nkpu_crypto.cpp); the RSA side goes through the
+// component's API, so this file only needs the CCM client check and the
+// zeroize helper.
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+#include <mbedtls/private/ccm.h>
 #include <mbedtls/platform_util.h>
-#include <mbedtls/rsa.h>
 
 #include "nkpu_crypto.h"
 #include "nkpu_protocol.h"
