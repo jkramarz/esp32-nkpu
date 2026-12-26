@@ -7,6 +7,13 @@ network — no PIN, no recovery key, no domain, no Windows Server. It is the ESP
 [esp32-tang](https://github.com/Stunkymonkey/esp32-tang/): the same key storage, activation and Home Assistant
 machinery, with the MS-NKPU protocol ported from [JNKPU](https://github.com/iprice/JNKPU/).
 
+> **Developed with LLMs.** This project — the ESPHome component, its tests and its
+> documentation — was written with the help of large language models (OpenCode and Qwen4
+> running on Bazalt). Host-side tests cover the protocol and the RSA/CCM round trip (see
+> [tests/host](tests/host/README.md)); the NVS key store and the firmware itself have not
+> run on a device. It is an experimental project that protects BitLocker network-unlock
+> keys: read the code and the [design](docs/design.md) before you rely on it.
+
 - **Protocol:** DHCPv4 (option 60 `BITLOCKER`, option 43 + option 125) and DHCPv6
   (options 16 + 17), with all three of the protocol's undocumented errata the JNKPU
   implementations carry: the 12-byte CK header, the 60-byte AES-CCM payload, and the MAC at
