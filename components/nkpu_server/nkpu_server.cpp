@@ -495,8 +495,15 @@ void NkpuServer::publish_() {
     if (!this->last_error_text_sensor_->has_state() || this->last_error_text_sensor_->get_state() != error)
       this->last_error_text_sensor_->publish_state(error);
   }
-  if (this->last_client_text_sensor_ != nullptr && !this->last_client_.empty())
-    this->last_client_text_sensor_->publish_state(this->last_client_);
+  if (this->last_client_text_sensor_ != nullptr) {
+    std::string client;
+    {
+      LockGuard guard(this->lock_);
+      client = this->last_client_;
+    }
+    if (!client.empty())
+      this->last_client_text_sensor_->publish_state(client);
+  }
 #endif
 }
 
@@ -747,11 +754,13 @@ void NkpuServer::process_unlock_(const UnlockRequest &request) {
   }
 
   std::string client = format_ip(&request.addr);
-  this->last_client_ = client;
+  {
+    LockGuard guard(this->lock_);
+    this->last_client_ = client;
+  }
   this->schedule_publish_();
 
   // Not active: a client is waiting to be unlocked. on_rejected says so;
-  // the client retries, exactly as it would with any other NKPU server.
   if (this->state_ != State::ACTIVE) {
     this->fire_(this->rejected_callback_, std::string(is_v6 ? "dhcpv6" : "dhcpv4"),
                 std::string(state_to_string(this->state_)));
@@ -921,8 +930,10 @@ void NkpuServer::activate_in_background(const std::string *password) {
   }
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   auto *job = new ActivateJob{this, {}, password != nullptr, SOURCE, true};
-  if (!this->start_activation_(job, password))
+  if (!this->start_activation_(job, password)) {
+    vSemaphoreDelete(job->done);
     delete job;  // NOLINT(cppcoreguidelines-owning-memory)
+  }
 }
 
 void NkpuServer::activate_task_(void *arg) {
