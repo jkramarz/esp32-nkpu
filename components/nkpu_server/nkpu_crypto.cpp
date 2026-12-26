@@ -413,7 +413,10 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
 
 std::string serialize_key(const NkpuKey &key) {
   JsonDocument doc(WipingAllocator::instance());
-  JsonObject k = doc.as<JsonObject>();
+  // to<JsonObject>(), not as<JsonObject>(): the document starts out null and
+  // as<>() casts without converting, so every assignment below would be a
+  // silent no-op and serializeJson() would write the four bytes "null".
+  JsonObject k = doc.to<JsonObject>();
   std::string n = base64url(key.n, KEY_BYTES);
   ScopedWipe<std::string> wipe_n{n};
   k["n"] = n;

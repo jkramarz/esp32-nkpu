@@ -166,6 +166,19 @@ int main(int argc, char **argv) {
   memcpy(key.n, n.data(), 256);
   memcpy(key.d, d.data(), 256);
 
+  // serialize_key is the write half of the NVS store: it must produce
+  // exactly what parse_key() accepts back. (It once cast the null document
+  // with as<JsonObject>() instead of converting with to<>(), stored the
+  // four bytes "null", and the device ignored its own key at boot.)
+  {
+    std::string ser = esphome::nkpu_server::serialize_key(key);
+    esphome::nkpu_server::NkpuKey back{};
+    std::string error;
+    bool ok = esphome::nkpu_server::parse_key(ser.c_str(), ser.size(), back, error);
+    check(ok && std::equal(back.n, back.n + 256, key.n) && std::equal(back.d, back.d + 256, key.d),
+          "serialize_key round-trips through parse_key");
+  }
+
   // --- The client's keys ---
   // The same values the generators in run.py / run_wsl.sh encrypt:
   // ck = 0x11..0x30, sk = 0xa0..0xbf, each 32 bytes.

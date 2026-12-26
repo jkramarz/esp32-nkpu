@@ -292,8 +292,17 @@ class JsonObject {
   JsonObject(JsonStub::Object *o = nullptr) : o_(o) {}
   bool isNull() const { return o_ == nullptr; }
 
+  // Like ArduinoJson, writing through operator[] creates the member when it
+  // does not exist yet; the variant binds to the (new) value's slot. A stub
+  // that only looked members up made every assignment in serialize_key() a
+  // silent no-op and hid the "null"-document bug from the round-trip test.
   JsonVariantConst operator[](const char *name) const {
-    return JsonVariantConst{o_ ? o_->find(name) : nullptr};
+    if (o_ == nullptr)
+      return JsonVariantConst{nullptr};
+    JsonStub::Value *&slot = o_->members[name];
+    if (slot == nullptr)
+      slot = new JsonStub::Value(std::monostate{});
+    return JsonVariantConst{slot};
   }
 
  private:
@@ -339,7 +348,12 @@ class JsonDocument {
     }
   }
 
-  template<typename T> bool is() const { return std::is_same_v<T, JsonStub::Object> && owned_ != nullptr; }
+  // ArduinoJson: is<JsonObject>() is true when the document holds an object.
+  template<typename T> bool is() const {
+    if constexpr (std::is_same_v<T, JsonObject> || std::is_same_v<T, JsonObjectConst>)
+      return owned_ != nullptr;
+    return false;
+  }
 
   // The component calls doc.as<JsonObjectConst>() and doc.as<JsonObject>(),
   // and doc["..."] for reading. The return type is dispatched through
@@ -351,10 +365,59 @@ class JsonDocument {
       return JsonObjectConst{owned_};
     }
   }
+  // ArduinoJson's converting form. The stub's document always owns an object
+  // (the allocator constructor), so to<T>() behaves like as<T>() here.
+  template<typename T> typename NkpuAsResult<T>::type to() const { return as<T>(); }
   template<typename T> JsonObjectConst operator[](const char *) const { return JsonObjectConst{owned_}; }
   template<typename T> JsonObject operator[](const char *) const { return JsonObject{owned_}; }
 
+  // The flat member list, for the serializeJson() free function below:
+  // strings quoted and minimally escaped, numbers and booleans verbatim.
+  // The component's documents hold base64url text and small integers.
+  void serialize_into(std::string &out) const {
+    out += '{';
+    bool first = true;
+    if (owned_ != nullptr) {
+      for (auto &[name, v] : owned_->members) {
+        if (!first)
+          out += ',';
+        first = false;
+        out += '"';
+        append_escaped(out, name);
+        out += "\":";
+        if (std::holds_alternative<std::string>(v->v)) {
+          out += '"';
+          append_escaped(out, std::get<std::string>(v->v));
+          out += '"';
+        } else if (std::holds_alternative<int>(v->v)) {
+          out += std::to_string(std::get<int>(v->v));
+        } else if (std::holds_alternative<double>(v->v)) {
+          out += std::to_string(std::get<double>(v->v));
+        } else if (std::holds_alternative<bool>(v->v)) {
+          out += std::get<bool>(v->v) ? "true" : "false";
+        } else {
+          out += "null";
+        }
+      }
+    }
+    out += '}';
+  }
+
  private:
+  static void append_escaped(std::string &out, const std::string &s) {
+    for (char c : s) {
+      if (c == '"' || c == '\\')
+        out += '\\';
+      else if (c == '\n')
+        out += "\\n";
+      else if (c == '\r')
+        out += "\\r";
+      else if (c == '\t')
+        out += "\\t";
+      else
+        out += c;
+    }
+  }
   void clear_() {
     if (owned_ == nullptr)
       return;
@@ -368,13 +431,20 @@ class JsonDocument {
 };
 
 // The serializeJson()/measureJson()/deserializeJson() the component uses for
-// /status and serialize_key(): the test does not exercise them; stubs that
-// produce a marker string are enough to compile.
-inline void serializeJson(JsonDocument &, std::string &out) { out = "{}"; }
+// /status and serialize_key(). serializeJson() writes the real members --
+// the serialize_key() round-trip test depends on it. measureJson() only
+// feeds std::string::reserve(), so a constant is enough.
+inline void serializeJson(JsonDocument &doc, std::string &out) { doc.serialize_into(out); }
 inline size_t measureJson(JsonDocument &) { return 2; }
 inline size_t serializeJson(JsonDocument &, const char *) { return 2; }
+// ArduinoJson's deserializeJson() is truthy on error (it returns a
+// DeserializationError), and the component's call sites test it that way;
+// the stub's deserialize() is truthy on success, so invert here.
+// ArduinoJson's deserializeJson() is truthy on error (it yields a
+// DeserializationError), which is how the component tests it; the stub's
+// deserialize() is truthy on success, so invert.
 inline bool deserializeJson(JsonDocument &doc, const char *json, size_t len) {
-  return doc.deserialize(json, len);
+  return !doc.deserialize(json, len);
 }
 
 // ArduinoJson's Allocator, for the component's WipingAllocator. The real
