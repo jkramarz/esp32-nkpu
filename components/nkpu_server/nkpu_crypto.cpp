@@ -267,8 +267,10 @@ bool read_int_member(JsonObjectConst k, const char *name, uint8_t *out, size_t l
   // decodes to about 3n/4 bytes; accept any size and place it right-aligned.
   size_t max_decoded = (s_len * 3) / 4 + 3;
   std::vector<uint8_t> buf(max_decoded);
+  ScopedWipe<std::vector<uint8_t>> wipe_buf{buf};
   size_t decoded = 0;
   std::string b64;
+  ScopedWipe<std::string> wipe_b64{b64};
   b64.reserve(s_len + 3);
   b64.assign(s, s_len);
   for (char &c : b64) {
@@ -289,7 +291,6 @@ bool read_int_member(JsonObjectConst k, const char *name, uint8_t *out, size_t l
     return false;
   memset(out, 0, len);
   memcpy(out + pad_by, buf.data(), decoded);
-  wipe(buf);
   return true;
 }
 
@@ -389,6 +390,7 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error, R
   uint8_t dbuf[KEY_BYTES] = {};
   if (!read_int_member(k, "d", dbuf, KEY_BYTES, false) || mbedtls_mpi_read_binary(&d, dbuf, KEY_BYTES) != 0) {
     error = "'d' is missing, too short or not base64";
+    mbedtls_platform_zeroize(dbuf, sizeof(dbuf));
     mbedtls_platform_zeroize(nbuf, sizeof(nbuf));
     mbedtls_mpi_free(&n);
     mbedtls_mpi_free(&e);
