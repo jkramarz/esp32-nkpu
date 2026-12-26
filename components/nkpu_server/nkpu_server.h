@@ -136,8 +136,14 @@ class NkpuServer : public Component {
   bool start_listeners_();
   void stop_listeners_();
   static void udp_recv_(void *arg, struct udp_pcb *pcb, struct pbuf *pbuf, const ip_addr_t *addr, uint16_t port);
-  /// One unlock, in lwIP's tcpip thread.
+  /// A received packet, in lwIP's receive context (the tcpip thread): the
+  /// cheap checks and the parse, then enqueue. See start_unlock_worker_().
   void process_packet_(struct pbuf *pbuf, const ip_addr_t *addr);
+  struct UnlockRequest;
+  /// The unlock pipeline, in the nkpu_unlock task: RSA, CCM, reply, counters.
+  void process_unlock_(const UnlockRequest &request);
+  static void unlock_worker_(void *arg);
+  bool start_unlock_worker_();
   /// Counts a failed unlock and fires on_unlock.
   void unlock_failed_(const std::string &client);
   /// Sends one reply datagram. IPv4 only for now (see the README).
@@ -174,10 +180,12 @@ class NkpuServer : public Component {
   std::string last_error_;
   mutable Mutex info_lock_;
 
-  // The listeners. RSA runs in lwIP's tcpip thread; its stack is the
-  // deepest one here (see the README).
+  // The listeners. RSA does not run here: the tcpip thread must stay free,
+  // and its core lock makes the socket send in send_reply_ deadlock from
+  // the receive context.
   struct udp_pcb *pcb_v4_{nullptr};
   struct udp_pcb *pcb_v6_{nullptr};
+  void *unlock_queue_{nullptr};
 
   std::string last_client_;
   uint32_t active_since_ms_{0};

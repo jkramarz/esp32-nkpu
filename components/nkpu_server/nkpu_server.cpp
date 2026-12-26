@@ -10,6 +10,7 @@
 
 #include <esp_efuse.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <lwip/inet.h>
@@ -66,6 +67,8 @@ void NkpuServer::setup() {
 
   if (!this->start_listeners_())
     this->set_last_error_("Cannot start the DHCP listeners");
+  if (!this->start_unlock_worker_())
+    this->set_last_error_("Cannot start the unlock worker");
 
   // on_state_change fires once at boot with the initial state.
   this->setup_done_ = true;
@@ -620,14 +623,26 @@ void NkpuServer::udp_recv_(void *arg, struct udp_pcb *pcb, struct pbuf *pbuf, co
   static_cast<NkpuServer *>(arg)->process_packet_(pbuf, addr);
 }
 
+/// One enqueued unlock. A FreeRTOS queue memcpy's raw bytes, so the item
+/// must not own heap: the request bytes live in a fixed buffer. Both sides
+/// are ciphertext -- nothing secret crosses the queue.
+struct NkpuServer::UnlockRequest {
+  static constexpr size_t MAX_PACKET = 1024;
+  uint16_t len{0};
+  uint8_t packet[MAX_PACKET];
+  ip_addr_t addr{};
+};
+
 void NkpuServer::process_packet_(struct pbuf *pbuf, const ip_addr_t *addr) {
-  // Runs in the Wi-Fi driver's RX task: IDF hands received frames straight
-  // to netif->input (wlanif.c), not to the tcpip thread, and without the
-  // TCPIP core lock -- so send_reply_'s socket API, which locks internally,
-  // is safe from here. RSA-2048 decryption takes a moment and blocks that
-  // RX task; the pbuf is freed here, whatever happens.
+  // Runs in lwIP's receive context -- observed as the tcpip thread. The
+  // unlock must not happen here: RSA-2048 takes seconds, and send_reply_'s
+  // BSD sockets deadlock on the non-recursive TCPIP core lock from this
+  // context (the socket calls take the lock the receive path already
+  // holds). So this does the cheap checks and the parse, enqueues the
+  // request, and returns; the nkpu_unlock task runs the pipeline. The pbuf
+  // is freed here, whatever happens.
   std::unique_ptr<struct pbuf, decltype(&pbuf_free)> guard(pbuf, &pbuf_free);
-  if (pbuf->tot_len < 64) {
+  if (pbuf->tot_len < 64 || pbuf->tot_len > UnlockRequest::MAX_PACKET) {
     this->ignored_count_++;
     return;
   }
@@ -649,7 +664,7 @@ void NkpuServer::process_packet_(struct pbuf *pbuf, const ip_addr_t *addr) {
     return;
   }
 
-  // Is there an NKPU payload?
+  // Is there an NKPU payload? The worker re-parses from the copied bytes.
   std::vector<uint8_t> adm;
   if (is_v6) {
     adm = dhcpv6_get_payload(packet.data(), packet.size());
@@ -665,7 +680,68 @@ void NkpuServer::process_packet_(struct pbuf *pbuf, const ip_addr_t *addr) {
     return;
   }
 
-  std::string client = format_ip(addr);
+  UnlockRequest request;
+  request.len = static_cast<uint16_t>(packet.size());
+  memcpy(request.packet, packet.data(), packet.size());
+  request.addr = *addr;
+  if (xQueueSend(static_cast<QueueHandle_t>(this->unlock_queue_), &request, 0) != pdTRUE)
+    ESP_LOGW(TAG, "Unlock queue full; dropped a request from %s", format_ip(addr).c_str());
+}
+
+bool NkpuServer::start_unlock_worker_() {
+  this->unlock_queue_ = xQueueCreate(4, sizeof(UnlockRequest));
+  if (this->unlock_queue_ == nullptr) {
+    ESP_LOGE(TAG, "Cannot create the unlock queue");
+    return false;
+  }
+  // 10 KB: RSA-2048 measured ~6 KB of stack on the C3, plus the reply path.
+  // Priority 5, like the activation task: below the network tasks, so the
+  // RSA never starves Wi-Fi or lwIP. The task is a daemon for the app's
+  // lifetime; the component is not destroyed while it runs.
+  static constexpr UBaseType_t PRIORITY = 5;
+#if CONFIG_FREERTOS_UNICORE
+  const BaseType_t core = tskNO_AFFINITY;
+#else
+  const BaseType_t core = 0;
+#endif
+  if (xTaskCreatePinnedToCore(&NkpuServer::unlock_worker_, "nkpu_unlock", 10240, this, PRIORITY, nullptr, core) !=
+      pdPASS) {
+    ESP_LOGE(TAG, "Cannot start the unlock worker");
+    return false;
+  }
+  return true;
+}
+
+void NkpuServer::unlock_worker_(void *arg) {
+  NkpuServer *self = static_cast<NkpuServer *>(arg);
+  for (;;) {
+    UnlockRequest request;
+    if (xQueueReceive(static_cast<QueueHandle_t>(self->unlock_queue_), &request, portMAX_DELAY) == pdTRUE)
+      self->process_unlock_(request);
+  }
+}
+
+void NkpuServer::process_unlock_(const UnlockRequest &request) {
+  std::vector<uint8_t> packet(request.packet, request.packet + request.len);
+  const bool is_v6 = IP_IS_V6(&request.addr);
+
+  std::vector<uint8_t> adm;
+  if (is_v6) {
+    adm = dhcpv6_get_payload(packet.data(), packet.size());
+  } else {
+    Dhcpv4Payload p = dhcpv4_get_payload(packet.data(), packet.size());
+    if (p.complete)
+      adm.assign(p.adm.begin(), p.adm.end());
+  }
+  if (adm.empty()) {
+    // The producer filters these; a packet that parses one way there and
+    // another here would be a bug. Count it and move on.
+    this->ignored_count_++;
+    this->schedule_publish_();
+    return;
+  }
+
+  std::string client = format_ip(&request.addr);
   this->last_client_ = client;
   this->schedule_publish_();
 
@@ -679,7 +755,7 @@ void NkpuServer::process_packet_(struct pbuf *pbuf, const ip_addr_t *addr) {
 
   // The JNKPU pipeline: RSA-decrypt CK+SK, header the CK, AES-CCM encrypt
   // it under SK, move the MAC to the front. Failures are per-packet, like
-  // JNKPU's UnlockException: the unlock stops, the listener carries on.
+  // JNKPU's UnlockException: the unlock stops, the worker carries on.
   {
     LockGuard guard(this->lock_);
     if (!this->key_loaded_) {
@@ -726,14 +802,15 @@ void NkpuServer::process_packet_(struct pbuf *pbuf, const ip_addr_t *addr) {
       return;
     }
 
-    // Send it to the client on the protocol's reply port (68 / 546).
+    // Send it to the client on the protocol's reply port (68 / 546). The
+    // worker task holds no lwIP lock, so the BSD sockets lock cleanly.
     int ret;
     if (is_v6) {
       // The IPv6 send path is not wired up yet; see the README.
       ESP_LOGW(TAG, "Unlock for %s: IPv6 replies are not supported yet", client.c_str());
       ret = -1;
     } else {
-      ret = this->send_reply_(DHCPV4_REPLY_PORT, reply, ip_2_ip4(addr));
+      ret = this->send_reply_(DHCPV4_REPLY_PORT, reply, ip_2_ip4(&request.addr));
     }
     if (ret == 0) {
       this->unlock_count_++;
