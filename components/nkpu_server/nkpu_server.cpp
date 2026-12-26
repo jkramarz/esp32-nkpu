@@ -29,17 +29,6 @@ namespace esphome::nkpu_server {
 
 static const char *const TAG = "nkpu_server";
 
-/// Whether NVS, where the key is stored, is encrypted. Flash encryption
-/// alone leaves the nvs partition in plaintext; NVS encryption needs its own
-/// option and an nvs_keys partition, which flash encryption protects.
-static bool nvs_encrypted() {
-#ifdef CONFIG_NVS_ENCRYPTION
-  return esp_efuse_is_flash_encryption_enabled();
-#else
-  return false;
-#endif
-}
-
 const char *state_to_string(State state) {
   switch (state) {
     case State::UNPROVISIONED:
@@ -97,7 +86,7 @@ void NkpuServer::dump_config() {
                 "  Flash encryption: %s\n"
                 "  NVS encryption: %s",
                 this->max_failures_, this->lockout_ms_ / 1000, YESNO(esp_efuse_is_flash_encryption_enabled()),
-                YESNO(nvs_encrypted()));
+                YESNO(this->store_.is_encrypted()));
   {
     LockGuard guard(this->info_lock_);
     if (!this->last_error_.empty())
@@ -112,7 +101,7 @@ void NkpuServer::dump_config() {
 }
 
 bool NkpuServer::stores_plaintext_key_in_plaintext_nvs_() const {
-  return this->key_storage_ == KeyStorage::NVS && !this->require_password_ && !nvs_encrypted();
+  return this->key_storage_ == KeyStorage::NVS && !this->require_password_ && !this->store_.is_encrypted();
 }
 
 void NkpuServer::load_at_boot_() {
@@ -402,7 +391,7 @@ Result NkpuServer::status(bool detailed) {
     doc["key_storage"] = this->key_storage_ == KeyStorage::RAM ? "ram" : "nvs";
     doc["require_password"] = this->require_password_;
     doc["flash_encryption"] = esp_efuse_is_flash_encryption_enabled();
-    doc["nvs_encryption"] = nvs_encrypted();
+    doc["nvs_encryption"] = this->store_.is_encrypted();
     doc["admin_token"] = this->has_admin_token();
 
     // Public facts only: never the private part.

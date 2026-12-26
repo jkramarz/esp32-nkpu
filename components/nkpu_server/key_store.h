@@ -30,6 +30,7 @@ class KeyStore {
   bool open();
 
   bool exists();
+  bool is_encrypted() const;
 
   /// Reads the record, checks it and decrypts it if `password` is given.
   /// `payload` gets the JWK JSON; the caller wipes it.

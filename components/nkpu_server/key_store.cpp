@@ -141,6 +141,20 @@ bool KeyStore::exists() {
   return this->open_ && nvs_get_blob(this->handle_, NVS_KEY, nullptr, &len) == ESP_OK;
 }
 
+bool KeyStore::is_encrypted() const {
+  // NVS encryption is a build-time decision: nvs_flash_init() uses the
+  // encrypted NVS API only when CONFIG_NVS_ENCRYPTION is set. Flash
+  // encryption is a separate, independent feature — a device can have NVS
+  // encrypted with flash encryption off — so the eFuse must not be used
+  // here. If the flag is on, the partition is encrypted once boot has
+  // succeeded (it generates its keys on first boot as needed).
+#ifdef CONFIG_NVS_ENCRYPTION
+  return true;
+#else
+  return false;
+#endif
+}
+
 KeyStore::LoadResult KeyStore::load(std::vector<uint8_t> &payload, std::string &error, const std::string *password) {
   if (!this->open_) {
     error = "NVS is not available";
