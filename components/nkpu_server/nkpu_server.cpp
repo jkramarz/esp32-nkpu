@@ -54,10 +54,16 @@ void NkpuServer::setup() {
   this->base_->init();
   this->base_->add_handler_without_auth(&this->handler_);
 
-  if (!this->start_listeners_())
-    this->set_last_error_("Cannot start the DHCP listeners");
-  if (!this->start_unlock_worker_())
+  // The worker first: every packet the listeners accept is queued to it, so
+  // there is no point (and no safety) in accepting packets while it cannot
+  // run. The queue leaks nothing on failure — start_unlock_worker_ cleans up
+  // after itself.
+  if (this->start_unlock_worker_()) {
+    if (!this->start_listeners_())
+      this->set_last_error_("Cannot start the DHCP listeners");
+  } else {
     this->set_last_error_("Cannot start the unlock worker");
+  }
 
   // on_state_change fires once at boot with the initial state.
   this->setup_done_ = true;
@@ -681,6 +687,11 @@ void NkpuServer::process_packet_(struct pbuf *pbuf, const ip_addr_t *addr) {
     return;
   }
 
+  if (this->unlock_queue_ == nullptr) {
+    // The worker died or never started; xQueueSend() on a null handle aborts.
+    ESP_LOGW(TAG, "No unlock worker; dropped a request from %s", format_ip(addr).c_str());
+    return;
+  }
   UnlockRequest request;
   request.len = static_cast<uint16_t>(packet.size());
   memcpy(request.packet, packet.data(), packet.size());
@@ -708,6 +719,8 @@ bool NkpuServer::start_unlock_worker_() {
   if (xTaskCreatePinnedToCore(&NkpuServer::unlock_worker_, "nkpu_unlock", 10240, this, PRIORITY, nullptr, core) !=
       pdPASS) {
     ESP_LOGE(TAG, "Cannot start the unlock worker");
+    vQueueDelete(static_cast<QueueHandle_t>(this->unlock_queue_));
+    this->unlock_queue_ = nullptr;
     return false;
   }
   return true;
