@@ -15,6 +15,7 @@
 #include <lwip/inet.h>
 #include <lwip/ip6.h>
 #include <lwip/sockets.h>
+#include <lwip/tcpip.h>
 #include <lwip/udp.h>
 #include <mbedtls/platform_util.h>
 
@@ -533,45 +534,73 @@ std::string format_ip(const ip_addr_t *addr) {
 }  // namespace
 
 bool NkpuServer::start_listeners_() {
+  // The raw lwIP API needs the TCPIP core lock (CONFIG_LWIP_TCPIP_CORE_LOCKING):
+  // setup() runs in the ESPHome task, not the tcpip thread, and udp_new()
+  // asserts without the lock. ESP_LOG stays outside it -- a blocking UART
+  // write must not stall the whole network stack while the lock is held.
+  bool v4_new_ok = false;
+  err_t err_v4 = ERR_OK;
+  err_t err_v6 = ERR_OK;
+
+  LOCK_TCPIP_CORE();
   // IPv4: BOOTPS. lwIP's UDP pcb accepts broadcasts to 67 on any interface.
   this->pcb_v4_ = udp_new();
-  if (this->pcb_v4_ == nullptr) {
+  v4_new_ok = this->pcb_v4_ != nullptr;
+  if (v4_new_ok) {
+    err_v4 = udp_bind(this->pcb_v4_, IP_ADDR_ANY, DHCPV4_PORT);
+    if (err_v4 == ERR_OK) {
+      udp_recv(this->pcb_v4_, &NkpuServer::udp_recv_, this);
+    } else {
+      udp_remove(this->pcb_v4_);
+      this->pcb_v4_ = nullptr;
+    }
+  }
+#if LWIP_IPV6
+  if (v4_new_ok && err_v4 == ERR_OK) {
+    // IPv6: DHCPv6 on the any-address. JNKPU joins ff02::1:2 per interface;
+    // lwIP makes that awkward, so this listens for what reaches the port
+    // (see the README's limitations).
+    this->pcb_v6_ = udp_new_ip_type(IPADDR_TYPE_V6);
+    if (this->pcb_v6_ != nullptr) {
+      err_v6 = udp_bind(this->pcb_v6_, IP6_ADDR_ANY, DHCPV6_PORT);
+      if (err_v6 == ERR_OK) {
+        udp_recv(this->pcb_v6_, &NkpuServer::udp_recv_, this);
+      } else {
+        udp_remove(this->pcb_v6_);
+        this->pcb_v6_ = nullptr;
+      }
+    }
+  }
+#endif
+  UNLOCK_TCPIP_CORE();
+
+  if (!v4_new_ok) {
     ESP_LOGE(TAG, "udp_new failed (IPv4)");
     return false;
   }
-  err_t err = udp_bind(this->pcb_v4_, IP_ADDR_ANY, DHCPV4_PORT);
-  if (err != ERR_OK) {
-    ESP_LOGE(TAG, "udp_bind :67 failed: %d", err);
-    udp_remove(this->pcb_v4_);
-    this->pcb_v4_ = nullptr;
+  if (err_v4 != ERR_OK) {
+    ESP_LOGE(TAG, "udp_bind :67 failed: %d", err_v4);
     return false;
   }
-  udp_recv(this->pcb_v4_, &NkpuServer::udp_recv_, this);
   ESP_LOGI(TAG, "Listening for DHCPv4/BOOTP on UDP %u", DHCPV4_PORT);
 
 #if LWIP_IPV6
-  // IPv6: DHCPv6 on the any-address. JNKPU joins ff02::1:2 per interface;
-  // lwIP makes that awkward, so this listens for what reaches the port
-  // (see the README's limitations).
-  this->pcb_v6_ = udp_new_ip_type(IPADDR_TYPE_V6);
   if (this->pcb_v6_ == nullptr) {
     ESP_LOGE(TAG, "udp_new_ip_type failed (IPv6)");
     return true;  // IPv4 works on its own, like JNKPU's non-strict mode
   }
-  err = udp_bind(this->pcb_v6_, IP6_ADDR_ANY, DHCPV6_PORT);
-  if (err != ERR_OK) {
-    ESP_LOGW(TAG, "udp_bind :547 failed: %d (IPv6 listener off)", err);
-    udp_remove(this->pcb_v6_);
-    this->pcb_v6_ = nullptr;
+  if (err_v6 != ERR_OK) {
+    ESP_LOGW(TAG, "udp_bind :547 failed: %d (IPv6 listener off)", err_v6);
     return true;
   }
-  udp_recv(this->pcb_v6_, &NkpuServer::udp_recv_, this);
   ESP_LOGI(TAG, "Listening for DHCPv6 on UDP %u", DHCPV6_PORT);
 #endif
   return true;
 }
 
 void NkpuServer::stop_listeners_() {
+  // Raw lwIP API: needs the TCPIP core lock (see start_listeners_).
+  LOCK_TCPIP_CORE();
   if (this->pcb_v4_ != nullptr) {
     udp_recv(this->pcb_v4_, nullptr, nullptr);
     udp_remove(this->pcb_v4_);
@@ -584,6 +613,7 @@ void NkpuServer::stop_listeners_() {
     this->pcb_v6_ = nullptr;
   }
 #endif
+  UNLOCK_TCPIP_CORE();
 }
 
 void NkpuServer::udp_recv_(void *arg, struct udp_pcb *pcb, struct pbuf *pbuf, const ip_addr_t *addr, uint16_t port) {
@@ -591,8 +621,11 @@ void NkpuServer::udp_recv_(void *arg, struct udp_pcb *pcb, struct pbuf *pbuf, co
 }
 
 void NkpuServer::process_packet_(struct pbuf *pbuf, const ip_addr_t *addr) {
-  // Runs in lwIP's tcpip thread. RSA-2048 decryption takes a moment; the
-  // pbuf is freed here, whatever happens.
+  // Runs in the Wi-Fi driver's RX task: IDF hands received frames straight
+  // to netif->input (wlanif.c), not to the tcpip thread, and without the
+  // TCPIP core lock -- so send_reply_'s socket API, which locks internally,
+  // is safe from here. RSA-2048 decryption takes a moment and blocks that
+  // RX task; the pbuf is freed here, whatever happens.
   std::unique_ptr<struct pbuf, decltype(&pbuf_free)> guard(pbuf, &pbuf_free);
   if (pbuf->tot_len < 64) {
     this->ignored_count_++;
