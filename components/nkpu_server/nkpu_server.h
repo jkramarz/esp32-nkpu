@@ -176,6 +176,12 @@ class NkpuServer : public Component {
   bool setup_done_{false};
   NkpuKey key_{};
   bool key_loaded_{false};
+  /// The RSA context derived from key_ at provision, activation or boot
+  /// load: the unlock worker decrypts with it instead of re-deriving the
+  /// prime factorisation per packet. Freed with the key in clear_key_();
+  /// the worker holds lock_ across the pipeline, so nothing else needs
+  /// synchronising around it.
+  RsaContext *rsa_ctx_{nullptr};
   KeyStore store_;
   std::string last_error_;
   mutable Mutex info_lock_;

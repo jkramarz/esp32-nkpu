@@ -54,6 +54,18 @@ struct NkpuKey {
   ~NkpuKey();
 };
 
+/// An RSA context derived from a provisioned key: the prime factorisation
+/// and CRT parameters (P, Q, DP, DQ, QP) that deduce_primes() computes from
+/// (n, e, d), validated and ready for private-key operations. Deriving them
+/// is the seconds-long part of an unlock on target hardware; the server
+/// derives the context once per key load -- provision, activation, boot --
+/// and the unlock worker reuses it for every packet. Opaque: parse_key()
+/// creates it (out_ctx), rsa_free_context() destroys it.
+struct RsaContext;
+
+/// Frees a derived context; null is fine.
+void rsa_free_context(RsaContext *ctx);
+
 /// Public facts about the key, for /status: never the private part.
 struct KeyInfo {
   std::string sha1_fingerprint;  // hex of SHA-1(n), like a cert thumbprint
@@ -63,8 +75,11 @@ struct KeyInfo {
 /// Parses one RSA JWK (`{"n": "...", "e": 65537, "d": "..."}`, base64url,
 /// optionally with standard base64 or PEM input ignored). The key must be
 /// 2048 bits. On any error `key` is untouched and `error` holds a short
-/// message that is safe to log and send.
-bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error);
+/// message that is safe to log and send. When `out_ctx` is not null the slot
+/// is replaced unconditionally: any context it points to is freed, on
+/// success it receives the derived, validated context (the caller owns it),
+/// and on failure it is left null.
+bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error, RsaContext **out_ctx = nullptr);
 
 /// The key as a compact JSON payload parse_key() accepts, private part
 /// included. The caller wipes the result.
@@ -79,12 +94,18 @@ std::string base64url(const uint8_t *data, size_t len);
 KeyInfo key_info(const NkpuKey &key);
 
 /// Decrypts the client's 256-byte PKCS#1 v1.5 payload into CK+SK (64 bytes).
+/// Two entry points: the NkpuKey one derives the CRT parameters per call
+/// (seconds on target hardware -- one-shot callers, the host test), the
+/// RsaContext one reuses parameters derived once per key load, leaving only
+/// blinding and the two CRT exponentiations, which ESP-IDF's mbedTLS port
+/// runs on the ESP32-C3's RSA accelerator (CONFIG_MBEDTLS_HARDWARE_MPI).
 /// mbedTLS reports invalid padding explicitly (MBEDTLS_ERR_RSA_INVALID_PADDING),
 /// unlike the rsa crate's implicit rejection that JNKPU's crypto.rs documents;
 /// the exact length check restores the Java/JNKPU behaviour of failing the
 /// unlock ("Bad padding in payload") either way.
 /// @return 0 on success.
 int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len, std::vector<uint8_t> &out);
+int rsa_pkcs1_decrypt(RsaContext *ctx, const uint8_t *ciphertext, size_t len, std::vector<uint8_t> &out);
 
 /// Encrypts the 44-byte (12-byte header + CK) reply under SK with
 /// AES-256-CCM: 12-byte zero nonce, 16-byte MAC, no additional data. The

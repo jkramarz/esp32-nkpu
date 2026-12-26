@@ -70,6 +70,19 @@ WipingAllocator *WipingAllocator::instance() {
   return &allocator;
 }
 
+/// See nkpu_crypto.h: the derived RSA context, opaque to callers. The
+/// definition lives here so the header stays free of mbedTLS.
+struct RsaContext {
+  mbedtls_rsa_context rsa;
+};
+
+void rsa_free_context(RsaContext *ctx) {
+  if (ctx == nullptr)
+    return;
+  mbedtls_rsa_free(&ctx->rsa);
+  delete ctx;
+}
+
 // --- Key parsing ---
 
 namespace {
@@ -327,7 +340,15 @@ bool read_exponent(JsonVariantConst v, mbedtls_mpi &e) {
 
 }  // namespace
 
-bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
+bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error, RsaContext **out_ctx) {
+  // The derived-context slot is replaced unconditionally: whatever it still
+  // points to belonged to an earlier key load, and keeping it alive across a
+  // re-provision or a wipe would leave private parameters in RAM.
+  if (out_ctx != nullptr) {
+    rsa_free_context(*out_ctx);
+    *out_ctx = nullptr;
+  }
+
   // The document copies every string, "d" included, so it wipes as it frees.
   JsonDocument doc(WipingAllocator::instance());
   if (deserializeJson(doc, json, len)) {
@@ -388,12 +409,22 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
   }
 
   // Build the mbedtls key and let it check the pair: d * (e) must recover
-  // the modulus, and the private exponent must be a valid size.
-  mbedtls_rsa_context rsa;
-  rsa_init_v15(rsa);
-  int ret = rsa_fill_context(rsa, n, e, d);
+  // the modulus, and the private exponent must be a valid size. When the
+  // caller asked for the derived context, the checked context is handed over
+  // instead of freed: deriving the primes is the expensive part of a key
+  // load, and the unlock worker reuses the result for every packet.
+  mbedtls_rsa_context scratch;
+  RsaContext *derived = nullptr;
+  mbedtls_rsa_context *rsa = &scratch;
+  if (out_ctx != nullptr) {
+    derived = new RsaContext();
+    rsa = &derived->rsa;
+  }
+  rsa_init_v15(*rsa);
+
+  int ret = rsa_fill_context(*rsa, n, e, d);
   if (ret == 0)
-    ret = mbedtls_rsa_check_privkey(&rsa);
+    ret = mbedtls_rsa_check_privkey(rsa);
   if (ret != 0) {
     error = "d does not match n/e (key check failed)";
     ESP_LOGD(TAG, "rsa key check failed: -0x%04x", -ret);
@@ -404,7 +435,15 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
 
   mbedtls_platform_zeroize(dbuf, sizeof(dbuf));
   mbedtls_platform_zeroize(nbuf, sizeof(nbuf));
-  mbedtls_rsa_free(&rsa);
+  if (derived != nullptr) {
+    if (ret == 0) {
+      *out_ctx = derived;
+    } else {
+      rsa_free_context(derived);
+    }
+  } else {
+    mbedtls_rsa_free(&scratch);
+  }
   mbedtls_mpi_free(&n);
   mbedtls_mpi_free(&e);
   mbedtls_mpi_free(&d);
@@ -475,14 +514,46 @@ int fill_random(void *, unsigned char *output, size_t len) {
   return 0;
 }
 
+/// The decryption half shared by both rsa_pkcs1_decrypt() entry points:
+/// blinded PKCS#1 v1.5 decryption on an already-filled context, then the
+/// padding and exact-length checks. mbedTLS reports invalid padding
+/// explicitly (MBEDTLS_ERR_RSA_INVALID_PADDING) rather than the rsa crate's
+/// implicit rejection that JNKPU's crypto.rs documents; the exact-length
+/// check restores the JNKPU behaviour of failing the unlock on malformed
+/// input either way.
+int rsa_pkcs1_decrypt_with(mbedtls_rsa_context &rsa, const uint8_t *ciphertext, size_t len,
+                           std::vector<uint8_t> &out) {
+  if (len != KEY_BYTES)
+    return MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
+
+  // The plaintext must be exactly 64 bytes (CK+SK); any other length means
+  // bad padding. The length check catches a structurally valid but
+  // wrong-length block; either way the caller fails the unlock.
+  std::vector<uint8_t> plain(KEY_BYTES);
+  size_t plain_len = KEY_BYTES;
+  int ret = mbedtls_rsa_pkcs1_decrypt(&rsa, &fill_random, nullptr, &plain_len, ciphertext, plain.data(), KEY_BYTES);
+
+  if (ret != 0) {
+    wipe(plain);
+    ESP_LOGD(TAG, "rsa decrypt failed: -0x%04x", -ret);
+    return ret;
+  }
+  if (plain_len != 64) {
+    wipe(plain);
+    ESP_LOGW(TAG, "Bad padding in payload (decrypted to %u bytes, expected 64)", static_cast<unsigned>(plain_len));
+    return MBEDTLS_ERR_RSA_INVALID_PADDING;
+  }
+  // plain was sized for the full RSA block; hand back exactly the plaintext.
+  plain.resize(plain_len);
+  out = std::move(plain);
+  return 0;
+}
+
 }  // namespace
 
-/// Decrypts one block with blinded exponentiation. mbedTLS reports invalid
-/// padding explicitly (MBEDTLS_ERR_RSA_INVALID_PADDING) rather than the rsa
-/// crate's implicit rejection that JNKPU's crypto.rs documents; the
-/// exact-length check by the caller restores the JNKPU behaviour of failing
-/// the unlock on malformed input. The RSA context and its MPIs are about a
-/// kilobyte of stack in total, which the lwIP tcpip thread has.
+/// Derives the context from the key bytes per call: seconds on target
+/// hardware. One-shot callers and the host test use this; the server's hot
+/// path goes through the RsaContext overload instead.
 int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len, std::vector<uint8_t> &out) {
   if (len != KEY_BYTES)
     return MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
@@ -503,39 +574,29 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
   if (ret == 0)
     ret = rsa_fill_context(rsa, n, e, d);
 
-  // The plaintext must be exactly 64 bytes (CK+SK); any other length means
-  // bad padding. mbedTLS reports invalid padding explicitly
-  // (MBEDTLS_ERR_RSA_INVALID_PADDING), and the length check below catches a
-  // structurally valid but wrong-length block; either way the caller fails
-  // the unlock.
-  std::vector<uint8_t> plain(KEY_BYTES);
-  size_t plain_len = KEY_BYTES;
-  if (ret == 0) {
-    // mbedTLS 3.x (what ESP-IDF and ESPHome ship): no mode parameter, the
-    // output buffer is the sixth argument, and the RNG is not optional.
-    ret = mbedtls_rsa_pkcs1_decrypt(&rsa, &fill_random, nullptr, &plain_len, ciphertext, plain.data(), KEY_BYTES);
-  }
-
   mbedtls_platform_zeroize(&d, sizeof(d));
   mbedtls_mpi_free(&n);
   mbedtls_mpi_free(&e);
   mbedtls_mpi_free(&d);
-  mbedtls_rsa_free(&rsa);
 
   if (ret != 0) {
-    wipe(plain);
-    ESP_LOGD(TAG, "rsa decrypt failed: -0x%04x", -ret);
+    mbedtls_rsa_free(&rsa);
     return ret;
   }
-  if (plain_len != 64) {
-    wipe(plain);
-    ESP_LOGW(TAG, "Bad padding in payload (decrypted to %u bytes, expected 64)", static_cast<unsigned>(plain_len));
-    return MBEDTLS_ERR_RSA_INVALID_PADDING;
-  }
-  // plain was sized for the full RSA block; hand back exactly the plaintext.
-  plain.resize(plain_len);
-  out = std::move(plain);
-  return 0;
+  ret = rsa_pkcs1_decrypt_with(rsa, ciphertext, len, out);
+  mbedtls_rsa_free(&rsa);
+  return ret;
+}
+
+/// Decrypts with a context derived once per key load (parse_key's out_ctx):
+/// per packet this is blinding plus the two CRT exponentiations, which
+/// ESP-IDF's mbedTLS port runs on the ESP32-C3's RSA accelerator
+/// (CONFIG_MBEDTLS_HARDWARE_MPI). The context belongs to the server and is
+/// only ever used by the unlock worker, under lock_.
+int rsa_pkcs1_decrypt(RsaContext *ctx, const uint8_t *ciphertext, size_t len, std::vector<uint8_t> &out) {
+  if (ctx == nullptr)
+    return MBEDTLS_ERR_RSA_BAD_INPUT_DATA;
+  return rsa_pkcs1_decrypt_with(ctx->rsa, ciphertext, len, out);
 }
 
 // --- AES-256-CCM encryption ---

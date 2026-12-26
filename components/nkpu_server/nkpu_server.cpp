@@ -163,8 +163,10 @@ KeyStore::LoadResult NkpuServer::load_stored_key_(std::string &error, const std:
     error = "No stored key";
   if (result != KeyStore::LoadResult::OK)
     return result;
-  if (!parse_key(reinterpret_cast<const char *>(payload.data()), payload.size(), this->key_, error))
+  uint32_t derived_ms = millis();
+  if (!parse_key(reinterpret_cast<const char *>(payload.data()), payload.size(), this->key_, error, &this->rsa_ctx_))
     return KeyStore::LoadResult::ERROR;
+  ESP_LOGI(TAG, "Stored key derived and checked in %u ms", static_cast<unsigned>(millis() - derived_ms));
   this->key_loaded_ = true;
   return KeyStore::LoadResult::OK;
 }
@@ -250,7 +252,8 @@ Result NkpuServer::provision(const std::vector<uint8_t> &body) {
   }
 
   std::string error;
-  if (!parse_key(reinterpret_cast<const char *>(body.data()), body.size(), this->key_, error)) {
+  uint32_t derived_ms = millis();
+  if (!parse_key(reinterpret_cast<const char *>(body.data()), body.size(), this->key_, error, &this->rsa_ctx_)) {
     ESP_LOGW(TAG, "Provision rejected: %s", error.c_str());
     if (ram)
       this->fire_(this->activate_callback_, false);
@@ -258,8 +261,8 @@ Result NkpuServer::provision(const std::vector<uint8_t> &body) {
   }
   this->key_loaded_ = true;
   KeyInfo info = key_info(this->key_);
-  ESP_LOGI(TAG, "Provisioned an RSA-%u key (SHA-1 of the modulus: %s)", static_cast<unsigned>(info.bits),
-           info.sha1_fingerprint.c_str());
+  ESP_LOGI(TAG, "Provisioned an RSA-%u key in %u ms (SHA-1 of the modulus: %s)", static_cast<unsigned>(info.bits),
+           static_cast<unsigned>(millis() - derived_ms), info.sha1_fingerprint.c_str());
 
   if (ram) {
     // Nothing to store, so provisioning activates directly.
@@ -439,6 +442,8 @@ Result NkpuServer::status(bool detailed) {
 }
 
 void NkpuServer::clear_key_() {
+  rsa_free_context(this->rsa_ctx_);
+  this->rsa_ctx_ = nullptr;
   if (!this->key_loaded_)
     return;
   // ~NkpuKey() cannot run (the object lives with the component), so zero
@@ -764,7 +769,10 @@ void NkpuServer::process_unlock_(const UnlockRequest &request) {
     }
 
     std::vector<uint8_t> plain;
-    if (rsa_pkcs1_decrypt(this->key_, adm.data(), adm.size(), plain) != 0) {
+    uint32_t decrypt_ms = millis();
+    const int decrypt_ret = rsa_pkcs1_decrypt(this->rsa_ctx_, adm.data(), adm.size(), plain);
+    ESP_LOGI(TAG, "Unlock RSA decrypt took %u ms", static_cast<unsigned>(millis() - decrypt_ms));
+    if (decrypt_ret != 0) {
       this->unlock_failed_(client);
       return;
     }

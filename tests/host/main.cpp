@@ -319,6 +319,40 @@ int main(int argc, char **argv) {
   check(plain.size() == 64 && std::equal(plain.begin() + 32, plain.end(), std::begin(sk)),
         "RSA decrypt recovers the session key");
 
+  // --- The derived-context cache: parse_key derives once, decrypt reuses ---
+  // This is the server's hot path: the context is built at provision,
+  // activation or boot load, and every unlock packet decrypts with it.
+  {
+    esphome::nkpu_server::RsaContext *ctx = nullptr;
+    esphome::nkpu_server::NkpuKey derived_key{};
+    std::string error;
+    std::string ser = esphome::nkpu_server::serialize_key(key);
+    bool ok = esphome::nkpu_server::parse_key(ser.c_str(), ser.size(), derived_key, error, &ctx);
+    check(ok && ctx != nullptr && error.empty(), "parse_key hands back the derived context");
+    check(ok && std::equal(derived_key.n, derived_key.n + 256, key.n) &&
+              std::equal(derived_key.d, derived_key.d + 256, key.d),
+          "the derived key matches the original");
+
+    std::vector<uint8_t> plain_cached;
+    ret = esphome::nkpu_server::rsa_pkcs1_decrypt(ctx, adm.data(), adm.size(), plain_cached);
+    check(ret == 0 && plain_cached == plain, "the cached context decrypts identically to the per-call path");
+
+    std::vector<uint8_t> plain_cached2;
+    ret = esphome::nkpu_server::rsa_pkcs1_decrypt(ctx, adm.data(), adm.size(), plain_cached2);
+    check(ret == 0 && plain_cached2 == plain, "a second decrypt with the same context works (fresh blinding)");
+
+    // A failed parse frees the context it was handed and leaves null behind.
+    esphome::nkpu_server::RsaContext *second = nullptr;
+    ok = esphome::nkpu_server::parse_key(ser.c_str(), ser.size(), derived_key, error, &second);
+    check(ok && second != nullptr, "parse_key can derive a second context");
+    const char bad_json[] = "{\"n\": \"x\", \"e\": 65537, \"d\": \"y\"}";
+    bool bad = esphome::nkpu_server::parse_key(bad_json, sizeof(bad_json) - 1, derived_key, error, &second);
+    check(!bad && second == nullptr, "a failed parse frees the context and leaves null");
+
+    esphome::nkpu_server::rsa_free_context(nullptr);  // must not crash
+    esphome::nkpu_server::rsa_free_context(ctx);
+  }
+
   // Erratum 1: the 12-byte header in front of CK.
   static constexpr uint8_t CK_HEADER[12] = {0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x20, 0x00, 0x00};
   std::vector<uint8_t> headered_ck;
