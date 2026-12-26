@@ -6,10 +6,16 @@
 
 #include <esp_heap_caps.h>
 #include <esp_random.h>
+// mbedTLS 4 (ESP-IDF 6) gates its legacy MPI/GCM/HMAC declarations behind
+// MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS and hides rsa_context members behind
+// MBEDTLS_ALLOW_PRIVATE_ACCESS; mbedTLS 3.x, which the host test builds
+// against, knows neither macro. Define both in every translation unit that
+// touches the legacy API so the declaration view is uniform.
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
 #include <mbedtls/base64.h>
-// mbedTLS 4 (ESP-IDF 6) moved the legacy crypto headers under
-// mbedtls/private/; mbedTLS 3.x, which the host test builds against, still
-// exposes them publicly.
+// mbedTLS 4 moved the legacy crypto headers under mbedtls/private/; 3.x
+// still exposes them publicly.
 #if __has_include(<mbedtls/ccm.h>)
 #include <mbedtls/ccm.h>
 #else
@@ -18,8 +24,13 @@
 #include <mbedtls/md.h>
 #include <mbedtls/platform_util.h>
 #if __has_include(<mbedtls/rsa.h>)
+// 3.x: mbedtls_rsa_import()/complete() build a context from raw N/E/D.
+#define NKPU_RSA_HAS_IMPORT_COMPLETE 1
 #include <mbedtls/rsa.h>
 #else
+// 4.x: import/complete are gone and private operations require the CRT
+// parameters, so the component derives P/Q from (N, E, D) itself.
+#define NKPU_RSA_HAS_IMPORT_COMPLETE 0
 #include <mbedtls/private/rsa.h>
 #endif
 
@@ -78,12 +89,175 @@ WipingAllocator *WipingAllocator::instance() {
 
 namespace {
 
-// mbedTLS 3.x (what ESP-IDF and ESPHome ship): the RSA context is
-// initialised without padding, and the padding is set separately.
+// Both mbedTLS generations initialise the context without padding; the
+// padding is set separately.
 inline void rsa_init_v15(mbedtls_rsa_context &rsa) {
   mbedtls_rsa_init(&rsa);
   mbedtls_rsa_set_padding(&rsa, MBEDTLS_RSA_PKCS_V15, MBEDTLS_MD_NONE);
 }
+
+#if !NKPU_RSA_HAS_IMPORT_COMPLETE
+
+/// Port of mbedTLS 3.x's mbedtls_rsa_deduce_primes() (library/
+/// rsa_alt_helpers.c, Apache-2.0 OR GPL-2.0-or-later), which mbedTLS 4
+/// removed. 4.x still demands P, Q, DP, DQ and QP for every private
+/// operation - and computes its blinding values from P and Q - while the
+/// MS-NKPU key format carries only n, e and d. With K = D*E - 1 = 2^order*T
+/// (T odd), the walk a^(2^i*T) + 1 for each small prime a hits a
+/// non-trivial gcd with N once 2^i covers one prime factor's order; this is
+/// exactly what 3.x's mbedtls_rsa_complete() used to fill in P and Q.
+int deduce_primes(const mbedtls_mpi &n, const mbedtls_mpi &e, const mbedtls_mpi &d, mbedtls_mpi &p,
+                  mbedtls_mpi &q) {
+  static const uint8_t PRIMES[] = {
+      2,   3,   5,   7,   11,  13,  17,  19,  23,  29,  31,  37,  41,  43,  47,
+      53,  59,  61,  67,  71,  73,  79,  83,  89,  97,  101, 103, 107, 109, 113,
+      127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197,
+      199, 211, 223, 227, 229, 233, 239, 241, 251};
+
+  int ret = 0;
+  uint16_t attempt = 0;
+  uint16_t iter = 0;
+  uint16_t order = 0;
+  mbedtls_mpi t;      /* largest odd divisor of D*E - 1 */
+  mbedtls_mpi k;      /* current candidate */
+  mbedtls_mpi rr;     /* exp_mod scratch, where 3.x reused Q */
+  mbedtls_mpi eight;
+  mbedtls_mpi_init(&t);
+  mbedtls_mpi_init(&k);
+  mbedtls_mpi_init(&rr);
+  mbedtls_mpi_init(&eight);
+
+  if (mbedtls_mpi_cmp_int(&n, 0) <= 0 || mbedtls_mpi_cmp_int(&d, 1) <= 0 ||
+      mbedtls_mpi_cmp_mpi(&d, &n) >= 0 || mbedtls_mpi_cmp_int(&e, 1) <= 0 ||
+      mbedtls_mpi_cmp_mpi(&e, &n) >= 0) {
+    ret = MBEDTLS_ERR_MPI_BAD_INPUT_DATA;
+    goto cleanup;
+  }
+
+  // T := D*E - 1, then its largest odd divisor.
+  ret = mbedtls_mpi_mul_mpi(&t, &d, &e);
+  if (ret == 0)
+    ret = mbedtls_mpi_sub_int(&t, &t, 1);
+  if (ret != 0)
+    goto cleanup;
+
+  order = static_cast<uint16_t>(mbedtls_mpi_lsb(&t));
+  if (order == 0) {
+    ret = MBEDTLS_ERR_MPI_BAD_INPUT_DATA;
+    goto cleanup;
+  }
+  ret = mbedtls_mpi_shift_r(&t, order);
+  if (ret != 0)
+    goto cleanup;
+
+  // 3.x read N->p[0] to skip 2 when N == 1 mod 8; take a modulo instead so
+  // no internal member is touched.
+  {
+    mbedtls_mpi r;
+    mbedtls_mpi_init(&r);
+    ret = mbedtls_mpi_lset(&eight, 8);
+    if (ret == 0)
+      ret = mbedtls_mpi_mod_mpi(&r, &n, &eight);
+    if (ret == 0 && mbedtls_mpi_cmp_int(&r, 1) == 0)
+      attempt = 1;
+    mbedtls_mpi_free(&r);
+  }
+  if (ret != 0)
+    goto cleanup;
+
+  for (; attempt < static_cast<uint16_t>(sizeof(PRIMES)); ++attempt) {
+    ret = mbedtls_mpi_lset(&k, PRIMES[attempt]);
+    if (ret != 0)
+      goto cleanup;
+
+    // p doubles as the gcd scratch, as in 3.x.
+    ret = mbedtls_mpi_gcd(&p, &k, &n);
+    if (ret != 0)
+      goto cleanup;
+    if (mbedtls_mpi_cmp_int(&p, 1) != 0)
+      continue;
+
+    ret = mbedtls_mpi_exp_mod(&k, &k, &t, &n, &rr);
+    if (ret != 0)
+      goto cleanup;
+
+    for (iter = 1; iter <= order; ++iter) {
+      // Reaching 1 early means there is no point in squaring further.
+      if (mbedtls_mpi_cmp_int(&k, 1) == 0)
+        break;
+      ret = mbedtls_mpi_add_int(&k, &k, 1);
+      if (ret == 0)
+        ret = mbedtls_mpi_gcd(&p, &k, &n);
+      if (ret != 0)
+        goto cleanup;
+      if (mbedtls_mpi_cmp_int(&p, 1) == 1 && mbedtls_mpi_cmp_mpi(&p, &n) == -1) {
+        // Non-trivial divisor found: q := n / p.
+        ret = mbedtls_mpi_div_mpi(&q, nullptr, &n, &p);
+        goto cleanup;
+      }
+      ret = mbedtls_mpi_sub_int(&k, &k, 1);
+      if (ret == 0)
+        ret = mbedtls_mpi_mul_mpi(&k, &k, &k);
+      if (ret == 0)
+        ret = mbedtls_mpi_mod_mpi(&k, &k, &n);
+      if (ret != 0)
+        goto cleanup;
+    }
+
+    // K must be 1 when (N, D, E) are consistent; otherwise stop early
+    // rather than burn time on a hopeless key.
+    if (mbedtls_mpi_cmp_int(&k, 1) != 0)
+      break;
+  }
+
+  ret = MBEDTLS_ERR_MPI_BAD_INPUT_DATA;
+
+cleanup:
+  mbedtls_mpi_free(&t);
+  mbedtls_mpi_free(&k);
+  mbedtls_mpi_free(&rr);
+  mbedtls_mpi_free(&eight);
+  return ret;
+}
+
+/// Fills an rsa_context from raw N/E/D the way 3.x's import()+complete()
+/// did: derive P/Q, then DP, DQ and QP, and set len. p and q must be fresh
+/// (3.x rejected non-empty outputs); on error their contents are undefined,
+/// as in 3.x.
+int rsa_fill_context(mbedtls_rsa_context &rsa, const mbedtls_mpi &n, const mbedtls_mpi &e,
+                     const mbedtls_mpi &d) {
+  int ret = deduce_primes(n, e, d, rsa.P, rsa.Q);
+  if (ret != 0)
+    return ret;
+
+  mbedtls_mpi p1, q1;
+  mbedtls_mpi_init(&p1);
+  mbedtls_mpi_init(&q1);
+  ret = mbedtls_mpi_sub_int(&p1, &rsa.P, 1);
+  if (ret == 0)
+    ret = mbedtls_mpi_mod_mpi(&rsa.DP, &d, &p1);
+  if (ret == 0)
+    ret = mbedtls_mpi_sub_int(&q1, &rsa.Q, 1);
+  if (ret == 0)
+    ret = mbedtls_mpi_mod_mpi(&rsa.DQ, &d, &q1);
+  if (ret == 0)
+    ret = mbedtls_mpi_inv_mod(&rsa.QP, &rsa.Q, &rsa.P);
+  mbedtls_mpi_free(&p1);
+  mbedtls_mpi_free(&q1);
+  if (ret != 0)
+    return ret;
+
+  ret = mbedtls_mpi_copy(&rsa.N, &n);
+  if (ret == 0)
+    ret = mbedtls_mpi_copy(&rsa.E, &e);
+  if (ret == 0)
+    ret = mbedtls_mpi_copy(&rsa.D, &d);
+  if (ret == 0)
+    rsa.len = mbedtls_mpi_size(&rsa.N);
+  return ret;
+}
+
+#endif  // !NKPU_RSA_HAS_IMPORT_COMPLETE
 
 /// Reads a JWK member as a big-endian integer into exactly `len` bytes. The
 /// member may be shorter than `len` only when `pad` is set (the `n` of a key
@@ -236,9 +410,14 @@ bool parse_key(const char *json, size_t len, NkpuKey &key, std::string &error) {
   // the modulus, and the private exponent must be a valid size.
   mbedtls_rsa_context rsa;
   rsa_init_v15(rsa);
-  int ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &d, &e);
+  int ret = 0;
+#if NKPU_RSA_HAS_IMPORT_COMPLETE
+  ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &d, &e);
   if (ret == 0)
     ret = mbedtls_rsa_complete(&rsa);
+#else
+  ret = rsa_fill_context(rsa, n, e, d);
+#endif
   if (ret == 0)
     ret = mbedtls_rsa_check_privkey(&rsa);
   if (ret != 0) {
@@ -344,10 +523,15 @@ int rsa_pkcs1_decrypt(const NkpuKey &key, const uint8_t *ciphertext, size_t len,
     ret = mbedtls_mpi_lset(&e, 65537);
   if (ret == 0)
     ret = mbedtls_mpi_read_binary(&d, key.d, KEY_BYTES);
+#if NKPU_RSA_HAS_IMPORT_COMPLETE
   if (ret == 0)
     ret = mbedtls_rsa_import(&rsa, &n, nullptr, nullptr, &d, &e);
   if (ret == 0)
     ret = mbedtls_rsa_complete(&rsa);
+#else
+  if (ret == 0)
+    ret = rsa_fill_context(rsa, n, e, d);
+#endif
 
   // The plaintext must be exactly 64 bytes (CK+SK); any other length means
   // bad padding. mbedTLS reports invalid padding explicitly

@@ -8,7 +8,12 @@
 #include <memory>
 #include <strings.h>
 
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include <esp_efuse.h>
+#else
 #include <esp_flash_encrypt.h>
+#endif
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -27,12 +32,22 @@ namespace esphome::nkpu_server {
 
 static const char *const TAG = "nkpu_server";
 
+// IDF 6 deprecated esp_flash_encryption_enabled() in favour of the efuse
+// API; keep both generations compiling.
+static bool flash_encryption_enabled() {
+#if ESP_IDF_VERSION_MAJOR >= 6
+  return esp_efuse_is_flash_encryption_enabled();
+#else
+  return esp_flash_encryption_enabled();
+#endif
+}
+
 /// Whether NVS, where the key is stored, is encrypted. Flash encryption
 /// alone leaves the nvs partition in plaintext; NVS encryption needs its own
 /// option and an nvs_keys partition, which flash encryption protects.
 static bool nvs_encrypted() {
 #ifdef CONFIG_NVS_ENCRYPTION
-  return esp_flash_encryption_enabled();
+  return flash_encryption_enabled();
 #else
   return false;
 #endif
@@ -92,7 +107,7 @@ void NkpuServer::dump_config() {
                 "  Auth backoff: %u failures, then %" PRIu32 " s lockout\n"
                 "  Flash encryption: %s\n"
                 "  NVS encryption: %s",
-                this->max_failures_, this->lockout_ms_ / 1000, YESNO(esp_flash_encryption_enabled()),
+                this->max_failures_, this->lockout_ms_ / 1000, YESNO(flash_encryption_enabled()),
                 YESNO(nvs_encrypted()));
   {
     LockGuard guard(this->info_lock_);
@@ -394,7 +409,7 @@ Result NkpuServer::status(bool detailed) {
   if (detailed) {
     doc["key_storage"] = this->key_storage_ == KeyStorage::RAM ? "ram" : "nvs";
     doc["require_password"] = this->require_password_;
-    doc["flash_encryption"] = esp_flash_encryption_enabled();
+    doc["flash_encryption"] = flash_encryption_enabled();
     doc["nvs_encryption"] = nvs_encrypted();
     doc["admin_token"] = this->has_admin_token();
 
